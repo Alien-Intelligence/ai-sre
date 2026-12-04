@@ -377,7 +377,9 @@ channel handles them in code and never hands them to Claude:
   exactly `target=<sentinel_target>`, `fingerprint=<Alertmanager fingerprint>` and
   `incident=none`. Nothing else is chosen: not the action, the target or a node.
 - `sentinel_action` must be in `channels/sentinel-remediation.json` (today
-  `restart_otel_agent_pod`, `restart_otel_collector` and `restart_skupper_controller`); changing that list is a reviewed
+  `restart_otel_agent_pod`, `restart_otel_collector`, `restart_skupper_controller` and, since 0.13.0,
+  `restart_uninstrumented_workload`, whose sentinel job refuses `workers-streaming`, `workers-processing` and
+  `backend-deployment` in every namespace: sentinel bug #140, 3h A2); changing that list is a reviewed
   MR. `sentinel_target` must be lowercase `/`-separated DNS-label-like segments, and one of
   the values the live job definition enforces for `target`. Anything else is logged and skipped.
 - It runs **once per firing episode** (fingerprint and `startsAt`), whatever the outcome:
