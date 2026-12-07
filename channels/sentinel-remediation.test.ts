@@ -396,11 +396,13 @@ test("only sentinel_class=remediable entries are remediable, whatever the JSON h
   }
 });
 
-test("the shipped allowlist is exactly the two OTel restarts and the Skupper controller restart, in sentinel's actions group", () => {
+test("the shipped allowlist is exactly the two OTel restarts, the Skupper controller restart and the uninstrumented-workload restart, in sentinel's actions group", () => {
+  // restart_uninstrumented_workload since 0.13.0 (sentinel 3h A2): its job refuses workers and backend (bug #140).
+  // restart_deployment stays out until sentinel arms it (3h A3, after its dev rehearsal).
   assert.deepEqual(readRemediationConfig(DEFAULT_REMEDIATION_CONFIG_PATH), {
     rundeckProject: "sentinel",
     jobGroup: "actions",
-    actions: ["restart_otel_agent_pod", "restart_otel_collector", "restart_skupper_controller"],
+    actions: ["restart_otel_agent_pod", "restart_otel_collector", "restart_skupper_controller", "restart_uninstrumented_workload"],
   });
 });
 
