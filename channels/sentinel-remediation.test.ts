@@ -85,6 +85,8 @@ interface FakeBehaviour {
   /** The answers to successive reads of the execution; the last one repeats. A function is called per read. */
   statuses?: Array<string | Error> | (() => Promise<RundeckExecutionStatus>);
   failedStep?: RundeckFailedStep | undefined | Error;
+  /** How individual executions end, by id; wins over `statuses` and `failedStep` for the ids it names. */
+  byExecution?: Record<number, { status: string; failedStep?: RundeckFailedStep }>;
 }
 
 const JOB_STEPS = ["1. preconditions", "2. breaker", "3. action", "4. verify", "5. report"];
@@ -107,15 +109,19 @@ function fakeRundeck(behaviour: FakeBehaviour = {}): FakeRundeck {
       runs.push({ jobId, options });
       return behaviour.run ? behaviour.run() : { id: 42, permalink: "http://10.66.0.1:30440/project/sentinel/execution/show/42" };
     },
-    async execution() {
+    async execution(id) {
       const read = fake.reads++;
+      const specific = behaviour.byExecution?.[id];
+      if (specific) return { status: specific.status };
       const { statuses } = behaviour;
       if (typeof statuses === "function") return statuses();
       const answer = (statuses ?? ["succeeded"])[Math.min(read, (statuses ?? ["succeeded"]).length - 1)];
       if (answer instanceof Error) throw answer;
       return { status: answer };
     },
-    async failedStep() {
+    async failedStep(id) {
+      const specific = behaviour.byExecution?.[id];
+      if (specific) return specific.failedStep;
       if (behaviour.failedStep instanceof Error) throw behaviour.failedStep;
       return behaviour.failedStep;
     },
@@ -396,13 +402,14 @@ test("only sentinel_class=remediable entries are remediable, whatever the JSON h
   }
 });
 
-test("the shipped allowlist is exactly the two OTel restarts, the Skupper controller restart and the uninstrumented-workload restart, in sentinel's actions group", () => {
+test("the shipped allowlist is exactly the two OTel restarts, the Skupper controller restart, the uninstrumented-workload restart and the operator's restart_deployment, in sentinel's actions group", () => {
   // restart_uninstrumented_workload since 0.13.0 (sentinel 3h A2): its job refuses workers and backend (bug #140).
-  // restart_deployment stays out until sentinel arms it (3h A3, after its dev rehearsal).
+  // restart_deployment since 0.14.0 (sentinel 3h A3): stage 1 of a stale prod operator heartbeat; its job refuses every
+  // target but the two prod planes' datacluster-operator, and refuses when both planes are stale.
   assert.deepEqual(readRemediationConfig(DEFAULT_REMEDIATION_CONFIG_PATH), {
     rundeckProject: "sentinel",
     jobGroup: "actions",
-    actions: ["restart_otel_agent_pod", "restart_otel_collector", "restart_skupper_controller", "restart_uninstrumented_workload"],
+    actions: ["restart_otel_agent_pod", "restart_otel_collector", "restart_skupper_controller", "restart_uninstrumented_workload", "restart_deployment"],
   });
 });
 
@@ -853,4 +860,277 @@ test("a new episode does not drop the comment an earlier one still owes its issu
 
   assert.equal(next.status, "started");
   assert.deepEqual(down.comments.map((c) => c.issueKey).sort(), ["SDS-1234", "SDS-2000"]);
+});
+
+
+// -- The plane step: the plane's controller, after the platform's failed its verify ---------------
+
+const PLATFORM_TARGET = "platform-prod/infrastructure/skupper-controller";
+const PLANE_TARGET = "data-cluster-alien-hosted/datacluster-system/skupper-controller";
+const PLANE_OPTIONS: RundeckJobOption[] = [
+  { name: "target", enforced: true, values: [PLATFORM_TARGET, PLANE_TARGET, "data-cluster-biorxiv/datacluster-system/skupper-controller"] },
+  { name: "fingerprint", enforced: false, values: [] },
+  { name: "incident", enforced: false, values: [] },
+];
+const VERIFY_FAILED = { 42: { status: "failed", failedStep: { number: 4, output: ["probe did not pass twice"] } } };
+
+/** The armed prod skupper_link alert: the platform's controller first, the plane's named beside it. */
+function planeAlert(labels: Record<string, string | undefined> = {}): IncomingAlert {
+  const merged = { environment: "prod", sentinel_target: PLATFORM_TARGET, sentinel_target_plane: PLANE_TARGET, ...labels };
+  const defined = Object.fromEntries(Object.entries(merged).filter((entry): entry is [string, string] => entry[1] !== undefined));
+  return alongside({ labels: defined });
+}
+
+/** Rundeck where the first execution is 42 and a second, if asked for, is 43 (succeeding unless told otherwise). */
+function planeRundeck(behaviour: FakeBehaviour = {}): FakeRundeck {
+  let next = 42;
+  return fakeRundeck({
+    options: PLANE_OPTIONS,
+    run: async () => ({ id: next++, permalink: `http://10.66.0.1:30440/project/sentinel/execution/show/${next - 1}` }),
+    byExecution: { 42: { status: "succeeded" }, 43: { status: "succeeded" }, ...behaviour.byExecution },
+    ...(behaviour.run ? { run: behaviour.run } : {}),
+    ...(behaviour.find ? { find: behaviour.find } : {}),
+    ...(behaviour.options ? { options: behaviour.options } : {}),
+  });
+}
+
+async function runToEnd(rundeck: FakeRundeck, alertLabels: Record<string, string | undefined> = {}) {
+  const h = harness(rundeck);
+  await h.remediator.handleAlongside(planeAlert(alertLabels), FILED);
+  await h.remediator.idle();
+  return h;
+}
+
+test("a first run that failed at its verify step is followed by the same action on the plane's controller, once, with both outcomes commented", async () => {
+  const rundeck = planeRundeck({ byExecution: { ...VERIFY_FAILED, 43: { status: "succeeded" } } });
+  const { records, comments, logs } = await runToEnd(rundeck);
+
+  assert.deepEqual(rundeck.runs, [
+    { jobId: JOB_ID, options: { target: PLATFORM_TARGET, fingerprint: "fedcba9876543210", incident: "SDS-1234" } },
+    { jobId: JOB_ID, options: { target: PLANE_TARGET, fingerprint: "fedcba9876543210", incident: "SDS-1234" } },
+  ]);
+  assert.equal(comments.length, 2);
+  assert.match(comments[0].text, new RegExp(`${PLATFORM_TARGET}.*FAILED at step 4\\. verify`));
+  assert.match(comments[1].text, new RegExp(`${PLANE_TARGET}.*SUCCEEDED`));
+  const record = records.get("fedcba9876543210");
+  assert.equal(record?.verifyFailed, true);
+  assert.equal(record?.plane?.target, PLANE_TARGET);
+  assert.equal(record?.plane?.outcome, "started");
+  assert.equal(record?.plane?.executionId, 43);
+  assert.equal(record?.plane?.reported, true);
+  assert.match(logs.join("\n"), /failed at its verify step: running it on the plane's/);
+});
+
+test("the plane step that itself fails is commented as such and is not followed by anything further", async () => {
+  const rundeck = planeRundeck({ byExecution: { ...VERIFY_FAILED, 43: { status: "failed", failedStep: { number: 4, output: ["still down"] } } } });
+  const { comments } = await runToEnd(rundeck);
+
+  assert.equal(rundeck.runs.length, 2);
+  assert.equal(comments.length, 2);
+  assert.match(comments[1].text, /FAILED at step 4\. verify/);
+});
+
+test("the plane step is never run after a success, a breaker refusal, a failure at another step, or an execution not seen to its end", async () => {
+  const cases: Array<[string, FakeBehaviour]> = [
+    ["success", { byExecution: { 42: { status: "succeeded" } } }],
+    ["breaker", { byExecution: { 42: { status: "failed", failedStep: { number: 2, output: ["cooldown"] } } } }],
+    ["preconditions", { byExecution: { 42: { status: "failed", failedStep: { number: 1, output: ["not stale"] } } } }],
+    ["action", { byExecution: { 42: { status: "failed", failedStep: { number: 3, output: ["rollout failed"] } } } }],
+    ["no step to name", { byExecution: { 42: { status: "aborted" } } }],
+  ];
+  for (const [name, behaviour] of cases) {
+    const rundeck = planeRundeck(behaviour);
+    const { comments, records } = await runToEnd(rundeck);
+    assert.equal(rundeck.runs.length, 1, name);
+    assert.equal(comments.length, 1, name);
+    assert.equal(records.get("fedcba9876543210")?.plane, undefined, name);
+  }
+
+  const never = planeRundeck();
+  never.execution = async () => ({ status: "running" });
+  assert.equal((await runToEnd(never)).comments.length, 1);
+  assert.equal(never.runs.length, 1, "still running at the end of the window");
+});
+
+test("the plane step is never run when the first run was refused, or Rundeck could not be reached", async () => {
+  const refused = planeRundeck({ run: async () => Promise.reject(new RundeckError("run", 409, "api.error.execution.conflict", "already running")) });
+  await runToEnd(refused);
+  assert.equal(refused.runs.length, 1);
+
+  const unreachable = planeRundeck({ run: async () => Promise.reject(new OperationTimeoutError("run job", 1000)) });
+  const h = await runToEnd(unreachable);
+  assert.equal(unreachable.runs.length, 1);
+  assert.equal(h.records.get("fedcba9876543210")?.plane, undefined);
+
+  const mismatch = planeRundeck({ options: [{ name: "target", enforced: true, values: ["elsewhere"] }, ...PLANE_OPTIONS.slice(1)] });
+  await runToEnd(mismatch);
+  assert.equal(mismatch.runs.length, 0);
+});
+
+test("without a usable sentinel_target_plane there is no plane step: missing, malformed, or the platform's own target", async () => {
+  const cases: Array<[string, string | undefined]> = [
+    ["missing", undefined],
+    ["uppercase", "Data-Cluster/Datacluster-System/Skupper-Controller"],
+    ["option-like", "--all"],
+    ["traversal", "data-cluster/../skupper-controller"],
+    ["the platform's own", PLATFORM_TARGET],
+  ];
+  for (const [name, plane] of cases) {
+    const rundeck = planeRundeck({ byExecution: VERIFY_FAILED });
+    const { comments, records } = await runToEnd(rundeck, { sentinel_target_plane: plane });
+    assert.equal(rundeck.runs.length, 1, name);
+    assert.equal(comments.length, 1, name);
+    assert.equal(records.get("fedcba9876543210")?.planeTarget, undefined, name);
+  }
+});
+
+test("a plane target the live job does not list is refused before any run, and the refusal is commented", async () => {
+  const rundeck = planeRundeck({ byExecution: VERIFY_FAILED });
+  const { comments, records } = await runToEnd(rundeck, { sentinel_target_plane: "data-cluster-other/datacluster-system/skupper-controller" });
+
+  assert.equal(rundeck.runs.length, 1, "only the platform run");
+  assert.equal(comments.length, 2);
+  assert.match(comments[1].text, /REFUSED|not one of the job's values/);
+  assert.equal(records.get("fedcba9876543210")?.plane?.outcome, "refused");
+});
+
+test("a stage-1 alert never has a plane step, whatever labels it carries", async () => {
+  const rundeck = planeRundeck({ byExecution: VERIFY_FAILED });
+  const { remediator } = harness(rundeck);
+  await remediator.handle(alert({ labels: { sentinel_action: "restart_skupper_controller", sentinel_target: PLATFORM_TARGET, sentinel_target_plane: PLANE_TARGET } }));
+  await remediator.idle();
+  assert.equal(rundeck.runs.length, 1);
+});
+
+test("a repeat of the episode, or a re-notification after the plane step, never runs it again", async () => {
+  const rundeck = planeRundeck({ byExecution: VERIFY_FAILED });
+  const { remediator } = harness(rundeck);
+  await remediator.handleAlongside(planeAlert(), FILED);
+  await remediator.idle();
+  assert.equal((await remediator.handleAlongside(planeAlert(), FILED)).status, "duplicate");
+  await remediator.idle();
+  assert.equal(rundeck.runs.length, 2);
+});
+
+test("a restart while the platform run is followed resumes to the plane step, run once", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "sre-remediation-")), "sentinel-remediations.json");
+  const store = createRemediationStore({ path, now: () => Date.UTC(2026, 9, 28, 9, 0) });
+  const before = store.load();
+  const dying = planeRundeck();
+  dying.execution = () => new Promise(() => {});
+  const first = harness(dying, { records: before, persist: () => store.save(before) });
+  await first.remediator.handleAlongside(planeAlert(), FILED);
+
+  const after = createRemediationStore({ path, now: () => Date.UTC(2026, 9, 28, 9, 5) }).load();
+  assert.equal(after.get("fedcba9876543210")?.planeTarget, PLANE_TARGET);
+  const second = planeRundeck({ byExecution: VERIFY_FAILED });
+  const restarted = harness(second, { records: after, persist: () => store.save(after) });
+  restarted.remediator.resume();
+  await restarted.remediator.idle();
+
+  assert.deepEqual(second.runs.map((r) => r.options.target), [PLANE_TARGET], "the platform run is not repeated; the plane's runs once");
+  assert.equal(restarted.comments.length, 2);
+});
+
+test("a restart after verify failed but before the plane step was claimed runs it, once", async () => {
+  const record: RemediationRecord = {
+    fingerprint: "fedcba9876543210",
+    startsAt: "2026-10-28T08:40:00Z",
+    alertName: "Hop down: skupper_link",
+    action: "restart_skupper_controller",
+    target: PLATFORM_TARGET,
+    claimedAt: Date.UTC(2026, 9, 28, 8, 41),
+    outcome: "started",
+    executionId: 42,
+    executionUrl: EXECUTION_URL,
+    detail: undefined,
+    incident: "SDS-1234",
+    pollUntil: Date.UTC(2026, 9, 28, 9, 40),
+    report: "Sentinel fix restart_skupper_controller on platform-prod/infrastructure/skupper-controller: FAILED at step 4. verify",
+    reported: true,
+    planeTarget: PLANE_TARGET,
+    verifyFailed: true,
+  };
+  const rundeck = planeRundeck();
+  const records = new Map([[record.fingerprint, record]]);
+  const { remediator, comments } = harness(rundeck, { records });
+
+  remediator.resume();
+  await remediator.idle();
+  remediator.resume();
+  await remediator.idle();
+
+  assert.deepEqual(rundeck.runs.map((r) => r.options.target), [PLANE_TARGET]);
+  assert.equal(comments.length, 1, "only the plane's report; the platform's was already posted");
+});
+
+test("a restart between the plane's claim and its run is reported as unknown, never re-run", async () => {
+  const record: RemediationRecord = {
+    fingerprint: "fedcba9876543210",
+    startsAt: "2026-10-28T08:40:00Z",
+    alertName: "Hop down: skupper_link",
+    action: "restart_skupper_controller",
+    target: PLATFORM_TARGET,
+    claimedAt: Date.UTC(2026, 9, 28, 8, 41),
+    outcome: "started",
+    executionId: 42,
+    executionUrl: EXECUTION_URL,
+    detail: undefined,
+    incident: "SDS-1234",
+    report: "failed at verify",
+    reported: true,
+    planeTarget: PLANE_TARGET,
+    verifyFailed: true,
+    plane: { target: PLANE_TARGET, outcome: "claimed", executionId: undefined, executionUrl: undefined, detail: undefined },
+  };
+  const rundeck = planeRundeck();
+  const { remediator, comments } = harness(rundeck, { records: new Map([[record.fingerprint, record]]) });
+
+  remediator.resume();
+  await remediator.idle();
+
+  assert.equal(rundeck.runs.length, 0);
+  assert.match(comments[0].text, new RegExp(`on ${PLANE_TARGET}: OUTCOME UNKNOWN`));
+});
+
+test("when the plane step's claim cannot be written, it is not run", async () => {
+  const rundeck = planeRundeck({ byExecution: VERIFY_FAILED });
+  let writes = 0;
+  const { remediator, logs } = harness(rundeck, {
+    persist: () => {
+      // the first run's claim and its start are written; the plane's claim (after the verify outcome) is not
+      if (++writes > 4) throw new Error("disk full");
+    },
+  });
+  await remediator.handleAlongside(planeAlert(), FILED);
+  await remediator.idle();
+
+  assert.equal(rundeck.runs.length, 1);
+  assert.match(logs.join("\n"), /plane step .* not run, the claim could not be persisted/);
+});
+
+test("the store keeps the plane fields across a restart, and drops a malformed plane step", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "sre-remediation-")), "r.json");
+  const store = createRemediationStore({ path, now: () => Date.UTC(2026, 9, 28, 9, 0) });
+  const good: RemediationRecord = {
+    fingerprint: "a1",
+    startsAt: "2026-10-28T08:40:00Z",
+    alertName: "x",
+    action: "restart_skupper_controller",
+    target: PLATFORM_TARGET,
+    claimedAt: Date.UTC(2026, 9, 28, 8, 41),
+    outcome: "started",
+    executionId: 42,
+    executionUrl: undefined,
+    detail: undefined,
+    incident: "SDS-1",
+    planeTarget: PLANE_TARGET,
+    verifyFailed: true,
+    plane: { target: PLANE_TARGET, outcome: "started", executionId: 43, executionUrl: undefined, detail: undefined, pollUntil: 5 },
+  };
+  store.save(new Map([[good.fingerprint, good]]));
+  assert.deepEqual(store.load().get("a1"), good);
+
+  writeFileSync(path, JSON.stringify([{ ...good, plane: { target: 5 } }]));
+  assert.equal(store.load().size, 0);
 });

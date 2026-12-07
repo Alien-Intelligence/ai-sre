@@ -379,7 +379,10 @@ channel handles them in code and never hands them to Claude:
 - `sentinel_action` must be in `channels/sentinel-remediation.json` (today
   `restart_otel_agent_pod`, `restart_otel_collector`, `restart_skupper_controller` and, since 0.13.0,
   `restart_uninstrumented_workload`, whose sentinel job refuses `workers-streaming`, `workers-processing` and
-  `backend-deployment` in every namespace: sentinel bug #140, 3h A2); changing that list is a reviewed
+  `backend-deployment` in every namespace: sentinel bug #140, 3h A2) and, since 0.14.0, `restart_deployment`
+  (stage 1 of a stale `operator` heartbeat on a prod plane: its sentinel job refuses every target but the
+  `datacluster-operator` of `data-cluster-alien-hosted` and `data-cluster-biorxiv`, and refuses when both
+  planes are stale; sentinel 3h A3, nothing else in the agent changes for it); changing that list is a reviewed
   MR. `sentinel_target` must be lowercase `/`-separated DNS-label-like segments, and one of
   the values the live job definition enforces for `target`. Anything else is logged and skipped.
 - It runs **once per firing episode** (fingerprint and `startsAt`), whatever the outcome:
@@ -415,6 +418,20 @@ Since 0.12.0 the same channel also files an **SDS issue at alert creation** and 
   execution (the job's own timeout plus 2 min, at most 60 min) and comments the outcome on the issue
   (succeeded, failed at which step, refused by the breaker, with the execution link). A restart
   in the middle resumes from `data/sentinel-remediations.json`.
+- **The plane step** (since 0.14.0, sentinel bug #159). An armed prod `skupper_link` alert also carries
+  `sentinel_target_plane`, the same action's controller on the plane the alert is for. The platform's
+  controller (`sentinel_target`) runs first. Only if that execution ends **failed at its verify step**
+  (the step named `<n>. verify` in the live job definition, read by step number) does the agent run the
+  same action once more with `target=<sentinel_target_plane>`, the same `incident` and fingerprint, follow
+  it with the same window and comment its outcome as a second comment on the issue. A success, a refusal
+  (preconditions, breaker, an option the job no longer declares), a failure at any other step, an
+  unreachable Rundeck or an execution not seen to its end never start it. `sentinel_target_plane` is checked like
+  `sentinel_target` (format, and one of the live job's enforced `target` values, else the step is refused
+  and commented); a missing or malformed one, or one equal to `sentinel_target`, means no plane step
+  (logged). It runs at most once per episode: the claim (`plane`, with `verifyFailed`) is written to
+  `data/sentinel-remediations.json` before Rundeck is asked, a restart resumes a half-done step and
+  reports a claim that never reached Rundeck as unknown, never re-running it. Stage-1 alerts have no
+  plane step. Old records without these fields load unchanged.
 
 Since 0.11.0 the signoz-webhook channel filters what reaches the session (alert-delivery.ts
 lists the order): one push per episode, no resolves, a 10-minute hold on legacy alerts, one
