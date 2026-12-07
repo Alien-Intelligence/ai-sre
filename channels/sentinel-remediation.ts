@@ -24,12 +24,20 @@
 // group (alert-ticket.ts) as `incident`, and the agent then follows the execution to its end and
 // comments the outcome on that issue. Without an issue key the fix does not run. The run is still
 // once per (fingerprint, startsAt), and the outcome survives a restart (resume()).
+//
+// The plane step (sentinel catalog/hops.yaml, skupper_link): such an alert may also name
+// `sentinel_target_plane`, the same action's resource on the plane the alert is for. The platform's
+// resource is run first; only when that run ended FAILED AT ITS VERIFY STEP is the plane's run
+// started, once, with the same incident and fingerprint, followed and commented the same way. A
+// success, a refusal (preconditions, breaker, definition), a failure at any other step, an
+// unreachable Rundeck or an execution not seen to its end never start it. The claim is persisted
+// before Rundeck is asked, so a restart resumes the step without ever running it twice.
 
 import { readFileSync } from "node:fs";
 import { z } from "zod";
 import type { TicketOutcome } from "./alert-ticket.js";
 import { describeNotRun, describeOutcome, watchExecution, withCommentRetries, type ReportSubject } from "./execution-report.js";
-import type { RemediationOutcome, RemediationRecord } from "./remediation-store.js";
+import type { PlaneStep, RemediationOutcome, RemediationRecord } from "./remediation-store.js";
 import { jobTimeoutMs, RundeckError, type RundeckClient, type RundeckJobOption } from "./rundeck-client.js";
 
 /** The class label sentinel puts on a stage-1 alert of a hop with `remediation`. */
@@ -56,6 +64,10 @@ const WATCH_GRACE_MS = 2 * 60 * 1000;
 const DEFAULT_MAX_WATCH_MS = 60 * 60 * 1000;
 // The options this path sends; the job must declare every one of them, because Rundeck OSS
 // accepts an undeclared option silently and the step would never see it.
+// The job's own name for its verify step, such as `4. verify`: the step identity the plane step keys on
+const VERIFY_STEP_NAME = /^\d+\.\s*verify$/;
+// Opens the comment of the plane step, so it reads as the second step of one fix
+const PLANE_STEP_PREFIX = "Plane step (the platform controller's run failed at verify): ";
 const SENT_OPTIONS = ["target", "fingerprint", "incident"] as const;
 
 // -- Allowlist configuration --------------------------------------------------
@@ -109,6 +121,8 @@ export interface RemediationRequest {
   target: string;
   /** `none` at stage 1, the SDS issue key for a fix alongside. */
   incident: string;
+  /** A well-formed `sentinel_target_plane` of a fix alongside; the live job still has to list it. */
+  planeTarget?: string;
 }
 
 const AlertShape = z.object({
@@ -132,7 +146,18 @@ export function isRemediable(alert: unknown): alert is IncomingAlert {
   return typeof labels === "object" && labels !== null && "sentinel_class" in labels && labels.sentinel_class === REMEDIABLE_CLASS;
 }
 
-type Validation = { kind: "resolved" } | { kind: "invalid"; reason: string } | { kind: "valid"; request: RemediationRequest };
+type Validation =
+  | { kind: "resolved" }
+  | { kind: "invalid"; reason: string }
+  /** `planeIgnored`: why a `sentinel_target_plane` the alert carries will not be used. */
+  | { kind: "valid"; request: RemediationRequest; planeIgnored?: string };
+
+function targetProblem(label: string, target: string): string | undefined {
+  if (target.length > TARGET_MAX_CHARS || !TARGET_PATTERN.test(target)) {
+    return `${label} ${JSON.stringify(target)} does not match ${TARGET_PATTERN}`;
+  }
+  return undefined;
+}
 
 export function validateRemediation(alert: IncomingAlert, config: RemediationConfig, incident: string = STAGE_ONE_INCIDENT): Validation {
   const shape = AlertShape.safeParse(alert);
@@ -152,15 +177,22 @@ export function validateRemediation(alert: IncomingAlert, config: RemediationCon
 
   const target = labels.sentinel_target;
   if (target === undefined) return { kind: "invalid", reason: "sentinel_target label is missing" };
-  if (target.length > TARGET_MAX_CHARS || !TARGET_PATTERN.test(target)) {
-    return { kind: "invalid", reason: `sentinel_target ${JSON.stringify(target)} does not match ${TARGET_PATTERN}` };
-  }
+  const targetIssue = targetProblem("sentinel_target", target);
+  if (targetIssue !== undefined) return { kind: "invalid", reason: targetIssue };
 
   if (incident !== STAGE_ONE_INCIDENT && !INCIDENT_PATTERN.test(incident)) {
     return { kind: "invalid", reason: `incident ${JSON.stringify(incident)} is not an SDS issue key` };
   }
 
-  return { kind: "valid", request: { fingerprint, startsAt, alertName: labels.alertname ?? "unknown", action, target, incident } };
+  const request: RemediationRequest = { fingerprint, startsAt, alertName: labels.alertname ?? "unknown", action, target, incident };
+
+  // Only a fix alongside follows its run to the end, so only it can see a verify failure
+  const plane = labels.sentinel_target_plane;
+  if (incident === STAGE_ONE_INCIDENT || plane === undefined) return { kind: "valid", request };
+  const planeIssue = targetProblem("sentinel_target_plane", plane);
+  if (planeIssue !== undefined) return { kind: "valid", request, planeIgnored: planeIssue };
+  if (plane === target) return { kind: "valid", request, planeIgnored: "sentinel_target_plane is the same as sentinel_target" };
+  return { kind: "valid", request: { ...request, planeTarget: plane } };
 }
 
 // -- The remediator -----------------------------------------------------------
@@ -238,13 +270,16 @@ function classify(err: unknown): { outcome: Extract<RemediationOutcome, "refused
   return { outcome: "failed", reason: errorMessage(err) };
 }
 
+/** What a run's state holds, shared by a record's own (first) run and its plane step. */
+type Leg = Pick<PlaneStep, "outcome" | "executionId" | "executionUrl" | "detail" | "pollUntil" | "report" | "reported">;
+
 export function createRemediator(deps: RemediatorDeps): Remediator {
   const { config, rundeck, records, persist, alongside, now = Date.now, log = (line: string) => console.error(line) } = deps;
   const maxWatchMs = alongside.maxWatchMs ?? DEFAULT_MAX_WATCH_MS;
   /** The background work of fixes alongside: following an execution, posting its comment. */
   const inflight = new Set<Promise<void>>();
-  /** Records whose comment is being posted, so it is never posted twice at once. */
-  const posting = new WeakSet<RemediationRecord>();
+  /** Runs whose comment is being posted, so it is never posted twice at once. */
+  const posting = new WeakSet<Leg>();
 
   function describe(request: Pick<RemediationRequest, "action" | "target" | "fingerprint" | "alertName" | "startsAt">): string {
     return `${config.jobGroup}/${request.action} target=${request.target} fingerprint=${request.fingerprint} (${request.alertName}, firing since ${request.startsAt})`;
@@ -269,8 +304,20 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
     inflight.add(task);
   }
 
-  function subject(record: RemediationRecord): ReportSubject {
-    return { action: record.action, target: record.target, executionId: record.executionId, executionUrl: record.executionUrl };
+  function subject(record: RemediationRecord, leg: Leg, target: string): ReportSubject {
+    return { action: record.action, target, executionId: leg.executionId, executionUrl: leg.executionUrl };
+  }
+
+  /** The request a run of `record` is described and made by; the plane step differs in the target alone. */
+  function requestOf(record: RemediationRecord, target: string): RemediationRequest {
+    return {
+      fingerprint: record.fingerprint,
+      startsAt: record.startsAt,
+      alertName: record.alertName,
+      action: record.action,
+      target,
+      incident: record.incident ?? STAGE_ONE_INCIDENT,
+    };
   }
 
   /** The job's own name for a step, such as `2. breaker`; undefined when it cannot be read. */
@@ -284,43 +331,61 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
     }
   }
 
-  /** Posts the record's report on its issue. Left unreported (and retried by resume()) when it cannot. */
-  async function postReport(record: RemediationRecord): Promise<void> {
-    if (record.incident === undefined || record.report === undefined || record.reported === true || posting.has(record)) return;
-    const { incident, report } = record;
-    posting.add(record);
+  /** Posts a run's report on the record's issue. Left unreported (and retried by resume()) when it cannot. */
+  async function postReport(record: RemediationRecord, leg: Leg, target: string): Promise<void> {
+    if (record.incident === undefined || leg.report === undefined || leg.reported === true || posting.has(leg)) return;
+    const { incident } = record;
+    const report = leg === record ? leg.report : `${PLANE_STEP_PREFIX}${leg.report}`;
+    posting.add(leg);
     try {
       await withCommentRetries(() => alongside.comment(incident, report), alongside.sleep);
     } catch (err) {
       log(
-        `[sentinel-remediation] could not comment the outcome of ${describe(record)} on ${incident}; ` +
+        `[sentinel-remediation] could not comment the outcome of ${describe(requestOf(record, target))} on ${incident}; ` +
           `it is retried at the next start of the channel: ${errorMessage(err)}. Outcome: ${report}`
       );
       return;
     } finally {
-      posting.delete(record);
+      posting.delete(leg);
     }
-    record.reported = true;
+    leg.reported = true;
     settle(record);
-    log(`[sentinel-remediation] commented the outcome of ${describe(record)} on ${incident}`);
+    log(`[sentinel-remediation] commented the outcome of ${describe(requestOf(record, target))} on ${incident}`);
   }
 
-  /** Follows the execution until it ends or the record's window closes, then reports. */
-  async function follow(record: RemediationRecord): Promise<void> {
-    if (record.executionId === undefined || record.pollUntil === undefined) return;
+  /** Follows the run until it ends or its window closes, then reports; the first run may then start the plane step. */
+  async function follow(record: RemediationRecord, leg: Leg, target: string): Promise<void> {
+    if (leg.executionId === undefined || leg.pollUntil === undefined) return;
     const outcome = await watchExecution({
       rundeck,
-      executionId: record.executionId,
-      deadline: record.pollUntil,
+      executionId: leg.executionId,
+      deadline: leg.pollUntil,
       sleep: alongside.sleep,
       now,
       log,
     });
     const name = outcome.kind === "failed" && outcome.step !== undefined ? await stepName(record, outcome.step.number) : undefined;
-    record.report = describeOutcome(subject(record), outcome, name);
+    leg.report = describeOutcome(subject(record, leg, target), outcome, name);
+    const isFirstRun = leg === record;
+    // Written together with the report, so a restart between the two cannot lose the plane step
+    if (isFirstRun && record.planeTarget !== undefined && outcome.kind === "failed" && failedAtVerify(record, outcome.step?.number)) {
+      record.verifyFailed = true;
+    }
     settle(record);
-    log(`[sentinel-remediation] outcome of ${describe(record)}: ${record.report}`);
-    await postReport(record);
+    log(`[sentinel-remediation] outcome of ${describe(requestOf(record, target))}: ${leg.report}`);
+    await postReport(record, leg, target);
+    if (isFirstRun) await runPlane(record);
+  }
+
+  /**
+   * Whether the step that failed is the verify step of the definition the execution RAN, which is the
+   * copy stored when it started, not whatever the job says now. Without a stored copy (a record from
+   * before the plane step existed) it is not known, and the plane step does not run.
+   */
+  function failedAtVerify(record: RemediationRecord, stepNumber: number | undefined): boolean {
+    if (stepNumber === undefined || record.steps === undefined) return false;
+    const name = record.steps[stepNumber - 1];
+    return name !== undefined && VERIFY_STEP_NAME.test(name) && Number(name.split(".")[0]) === stepNumber;
   }
 
   /** The window an execution is followed for: its job's own timeout and a grace, never past the ceiling. */
@@ -328,44 +393,85 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
     return jobTimeoutMs === undefined ? maxWatchMs : Math.min(jobTimeoutMs + WATCH_GRACE_MS, maxWatchMs);
   }
 
-  async function remediate(request: RemediationRequest, record: RemediationRecord): Promise<RemediationResult> {
+  /**
+   * Asks Rundeck for one run and records what came of it on `leg`. `followed` runs (fixes alongside)
+   * need a timeout the agent can bound, and are followed to their end.
+   */
+  async function remediate(request: RemediationRequest, record: RemediationRecord, leg: Leg): Promise<RemediationResult> {
+    const followed = record.incident !== undefined;
     try {
       const job = await rundeck.findJob(config.rundeckProject, config.jobGroup, request.action);
       const definition = await rundeck.jobDefinition(job.id);
       checkDefinition(definition.options, request.target);
       // Read only for a run that will be followed: a timeout the agent cannot bound is a refusal there
       let jobTimeout: number | undefined;
-      if (record.incident !== undefined) {
+      if (followed) {
         try {
           jobTimeout = jobTimeoutMs(definition.timeout);
         } catch (err) {
           throw new DefinitionMismatch(`the job's timeout cannot be read, so the run could not be followed: ${errorMessage(err)}`);
         }
       }
+      if (leg === record) record.steps = [...definition.steps];
       const execution = await rundeck.runJob(job.id, {
         target: request.target,
         fingerprint: request.fingerprint,
         incident: request.incident,
       });
 
-      record.outcome = "started";
-      record.executionId = execution.id;
-      record.executionUrl = execution.permalink;
-      if (record.incident !== undefined) record.pollUntil = now() + watchWindow(jobTimeout);
+      leg.outcome = "started";
+      leg.executionId = execution.id;
+      leg.executionUrl = execution.permalink;
+      if (followed) leg.pollUntil = now() + watchWindow(jobTimeout);
       settle(record);
       log(`[sentinel-remediation] started ${describe(request)}: execution ${execution.id}${execution.permalink ? ` ${execution.permalink}` : ""}`);
-      if (record.incident !== undefined) background(() => follow(record), `following execution ${execution.id}`);
+      if (followed) background(() => follow(record, leg, request.target), `following execution ${execution.id}`);
       return { status: "started", executionId: execution.id };
     } catch (err) {
       const { outcome, reason } = classify(err);
-      record.outcome = outcome;
-      record.detail = reason;
-      if (record.incident !== undefined) record.report = describeNotRun(subject(record), outcome, reason);
+      leg.outcome = outcome;
+      leg.detail = reason;
+      if (followed) leg.report = describeNotRun(subject(record, leg, request.target), outcome, reason);
       settle(record);
       log(`[sentinel-remediation] ${outcome} ${describe(request)}, not retried for this episode: ${reason}`);
-      if (record.incident !== undefined) background(() => postReport(record), `commenting on ${record.incident}`);
+      if (followed) background(() => postReport(record, leg, request.target), `commenting on ${record.incident}`);
       return { status: outcome, reason };
     }
+  }
+
+  /**
+   * The plane step, once the first run is over: due only when it ended failed at its verify step and
+   * the alert named a plane target. The claim is persisted before Rundeck is asked.
+   */
+  async function runPlane(record: RemediationRecord): Promise<void> {
+    if (record.verifyFailed !== true || record.planeTarget === undefined || record.plane !== undefined) return;
+    const target = record.planeTarget;
+    if (records.get(record.fingerprint) !== record) {
+      // A newer episode took the fingerprint's place while this run was followed: its alert is the one that decides
+      const text = `Plane step not run: a newer episode of this alert started while the platform controller's run was followed.`;
+      log(`[sentinel-remediation] ${text} (${describe(requestOf(record, target))})`);
+      if (record.incident !== undefined) {
+        const { incident } = record;
+        try {
+          await withCommentRetries(() => alongside.comment(incident, text), alongside.sleep);
+        } catch (err) {
+          log(`[sentinel-remediation] could not comment on ${incident} that the plane step was not run: ${errorMessage(err)}`);
+        }
+      }
+      return;
+    }
+    const plane: PlaneStep = { target, outcome: "claimed", executionId: undefined, executionUrl: undefined, detail: undefined };
+    record.plane = plane;
+    try {
+      persist();
+    } catch (err) {
+      // Nothing was asked of Rundeck, so the plane step is simply not run
+      record.plane = undefined;
+      log(`[sentinel-remediation] ERROR: plane step ${describe(requestOf(record, target))} not run, the claim could not be persisted: ${errorMessage(err)}`);
+      return;
+    }
+    log(`[sentinel-remediation] ${record.action} on ${record.target} failed at its verify step: running it on the plane's ${target}`);
+    await remediate(requestOf(record, target), record, plane);
   }
 
   /** The claim-then-run path both kinds of alert share. `incident` is `none` at stage 1. */
@@ -381,6 +487,9 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
       const { request } = validation;
       const previous = records.get(request.fingerprint);
       if (previous && previous.startsAt === request.startsAt) return { status: "duplicate", record: previous };
+      if (validation.planeIgnored !== undefined) {
+        log(`[sentinel-remediation] no plane step for ${describe(request)}: ${validation.planeIgnored}`);
+      }
 
       // Claimed and written before the first call to Rundeck, and synchronously, so neither a
       // concurrent delivery nor a restart mid-call can start a second run for this episode.
@@ -396,6 +505,7 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
         executionUrl: undefined,
         detail: undefined,
         ...(incident === STAGE_ONE_INCIDENT ? {} : { incident }),
+        ...(request.planeTarget === undefined ? {} : { planeTarget: request.planeTarget }),
       };
       records.set(request.fingerprint, record);
       try {
@@ -411,17 +521,26 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
 
       // The map keeps one record per fingerprint: a new episode must not take with it the comment an
       // earlier one still owes its issue
-      if (previous?.incident !== undefined && previous.report !== undefined && previous.reported !== true) {
-        background(() => postReport(previous), `commenting on ${previous.incident}`);
+      if (previous?.incident !== undefined) {
+        for (const [leg, target] of legsOf(previous)) {
+          if (leg.report !== undefined && leg.reported !== true) {
+            background(() => postReport(previous, leg, target), `commenting on ${previous.incident}`);
+          }
+        }
       }
 
-      return await remediate(request, record);
+      return await remediate(request, record, record);
     } catch (err) {
       // The last line of defence: an alert must never take the webhook channel down
       const reason = `unexpected error: ${errorMessage(err)}`;
       log(`[sentinel-remediation] ${reason}`);
       return { status: "failed", reason };
     }
+  }
+
+  /** The runs of a record, first run first, each with the target it acted on. */
+  function legsOf(record: RemediationRecord): Array<[Leg, string]> {
+    return record.plane === undefined ? [[record, record.target]] : [[record, record.target], [record.plane, record.plane.target]];
   }
 
   function alertIdentity(alert: IncomingAlert): string {
@@ -448,20 +567,27 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
 
     resume() {
       for (const record of records.values()) {
-        if (record.incident === undefined || record.reported === true) continue;
-        if (record.report !== undefined) {
-          background(() => postReport(record), `commenting on ${record.incident}`);
-        } else if (record.outcome === "started" && record.pollUntil !== undefined) {
-          log(`[sentinel-remediation] resuming the follow of execution ${record.executionId} for ${describe(record)}`);
-          background(() => follow(record), `following execution ${record.executionId}`);
-        } else if (record.outcome === "claimed") {
-          record.report =
-            `Sentinel fix ${record.action} on ${record.target}: OUTCOME UNKNOWN. The agent restarted before it recorded whether Rundeck started a run; ` +
-            "it was not retried. Check the Rundeck execution list for this fingerprint " +
-            record.fingerprint +
-            ".";
-          settle(record);
-          background(() => postReport(record), `commenting on ${record.incident}`);
+        if (record.incident === undefined) continue;
+        for (const [leg, target] of legsOf(record)) {
+          if (leg.reported === true) continue;
+          if (leg.report !== undefined) {
+            background(() => postReport(record, leg, target), `commenting on ${record.incident}`);
+          } else if (leg.outcome === "started" && leg.pollUntil !== undefined) {
+            log(`[sentinel-remediation] resuming the follow of execution ${leg.executionId} for ${describe(requestOf(record, target))}`);
+            background(() => follow(record, leg, target), `following execution ${leg.executionId}`);
+          } else if (leg.outcome === "claimed") {
+            leg.report =
+              `Sentinel fix ${record.action} on ${target}: OUTCOME UNKNOWN. The agent restarted before it recorded whether Rundeck started a run; ` +
+              "it was not retried. Check the Rundeck execution list for this fingerprint " +
+              record.fingerprint +
+              ".";
+            settle(record);
+            background(() => postReport(record, leg, target), `commenting on ${record.incident}`);
+          }
+        }
+        // The first run is over and failed at verify, but the restart came before the plane step was claimed
+        if (record.verifyFailed === true && record.plane === undefined && record.report !== undefined) {
+          background(() => runPlane(record), `running the plane step of ${record.fingerprint}`);
         }
       }
     },

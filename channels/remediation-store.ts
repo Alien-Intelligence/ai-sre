@@ -22,6 +22,22 @@ import { dirname } from "node:path";
  */
 export type RemediationOutcome = "claimed" | "started" | "refused" | "failed";
 
+/**
+ * The second run of a fix alongside: the same action on the plane's own resource, after the first
+ * run ended failed at its verify step. Claimed (and persisted) before it is asked of Rundeck, so
+ * it happens once per episode whatever a restart does.
+ */
+export interface PlaneStep {
+  target: string;
+  outcome: RemediationOutcome;
+  executionId: number | undefined;
+  executionUrl: string | undefined;
+  detail: string | undefined;
+  pollUntil?: number;
+  report?: string;
+  reported?: boolean;
+}
+
 export interface RemediationRecord {
   fingerprint: string; // Alertmanager fingerprint
   startsAt: string; // the episode: Alertmanager keeps startsAt across re-notifications
@@ -38,6 +54,10 @@ export interface RemediationRecord {
   pollUntil?: number; // when the agent stops following the execution
   report?: string; // the comment text, once the outcome is known
   reported?: boolean; // the comment is on the issue
+  planeTarget?: string; // sentinel_target_plane, once validated: what the plane step would act on
+  verifyFailed?: boolean; // the first run ended failed at its verify step, so the plane step is due
+  steps?: string[]; // the step names of the job definition the first run started with, such as `4. verify`
+  plane?: PlaneStep; // the plane step, present from the moment it is claimed
 }
 
 export interface RemediationStoreOptions {
@@ -65,6 +85,21 @@ function isOptional(value: unknown, type: "string" | "number" | "boolean"): bool
   return value === undefined || typeof value === type;
 }
 
+function isPlaneStep(value: unknown): value is PlaneStep {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.target === "string" &&
+    OUTCOMES.includes(candidate.outcome as RemediationOutcome) &&
+    isOptional(candidate.executionId, "number") &&
+    isOptional(candidate.executionUrl, "string") &&
+    isOptional(candidate.detail, "string") &&
+    isOptional(candidate.pollUntil, "number") &&
+    isOptional(candidate.report, "string") &&
+    isOptional(candidate.reported, "boolean")
+  );
+}
+
 function isRemediationRecord(value: unknown): value is RemediationRecord {
   if (typeof value !== "object" || value === null) return false;
   const candidate = value as Record<string, unknown>;
@@ -83,12 +118,35 @@ function isRemediationRecord(value: unknown): value is RemediationRecord {
     isOptional(candidate.incident, "string") &&
     isOptional(candidate.pollUntil, "number") &&
     isOptional(candidate.report, "string") &&
-    isOptional(candidate.reported, "boolean")
+    isOptional(candidate.reported, "boolean") &&
+    isOptional(candidate.planeTarget, "string") &&
+    isOptional(candidate.verifyFailed, "boolean") &&
+    (candidate.steps === undefined || (Array.isArray(candidate.steps) && candidate.steps.every((step) => typeof step === "string")))
+    // `plane` is not judged here: a malformed one must not cost the record (see restorePlane)
   );
 }
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** Field by field, like the record: JSON drops undefined keys and unknown ones are left behind. */
+function restorePlane(plane: unknown, planeTarget: string | undefined): PlaneStep {
+  if (!isPlaneStep(plane)) {
+    // Whether it ran is not knowable: kept as a claim, which the next start reports as unknown and never re-runs
+    console.error(`[remediation-store] a plane step of a record is malformed; it is kept as an unknown outcome and not re-run`);
+    return { target: planeTarget ?? "unknown", outcome: "claimed", executionId: undefined, executionUrl: undefined, detail: undefined };
+  }
+  return {
+    target: plane.target,
+    outcome: plane.outcome,
+    executionId: plane.executionId,
+    executionUrl: plane.executionUrl,
+    detail: plane.detail,
+    ...(plane.pollUntil === undefined ? {} : { pollUntil: plane.pollUntil }),
+    ...(plane.report === undefined ? {} : { report: plane.report }),
+    ...(plane.reported === undefined ? {} : { reported: plane.reported }),
+  };
 }
 
 export function createRemediationStore(options: RemediationStoreOptions): RemediationStore {
@@ -149,6 +207,10 @@ export function createRemediationStore(options: RemediationStoreOptions): Remedi
           ...(entry.pollUntil === undefined ? {} : { pollUntil: entry.pollUntil }),
           ...(entry.report === undefined ? {} : { report: entry.report }),
           ...(entry.reported === undefined ? {} : { reported: entry.reported }),
+          ...(entry.planeTarget === undefined ? {} : { planeTarget: entry.planeTarget }),
+          ...(entry.verifyFailed === undefined ? {} : { verifyFailed: entry.verifyFailed }),
+          ...(entry.steps === undefined ? {} : { steps: [...entry.steps] }),
+          ...(entry.plane === undefined ? {} : { plane: restorePlane(entry.plane, entry.planeTarget) }),
         });
       }
 
