@@ -66,6 +66,8 @@ const DEFAULT_MAX_WATCH_MS = 60 * 60 * 1000;
 // accepts an undeclared option silently and the step would never see it.
 // The job's own name for its verify step, such as `4. verify`: the step identity the plane step keys on
 const VERIFY_STEP_NAME = /^\d+\.\s*verify$/;
+// Opens the comment of the plane step, so it reads as the second step of one fix
+const PLANE_STEP_PREFIX = "Plane step (the platform controller's run failed at verify): ";
 const SENT_OPTIONS = ["target", "fingerprint", "incident"] as const;
 
 // -- Allowlist configuration --------------------------------------------------
@@ -333,7 +335,7 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
   async function postReport(record: RemediationRecord, leg: Leg, target: string): Promise<void> {
     if (record.incident === undefined || leg.report === undefined || leg.reported === true || posting.has(leg)) return;
     const { incident } = record;
-    const { report } = leg;
+    const report = leg === record ? leg.report : `${PLANE_STEP_PREFIX}${leg.report}`;
     posting.add(leg);
     try {
       await withCommentRetries(() => alongside.comment(incident, report), alongside.sleep);
@@ -366,11 +368,24 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
     leg.report = describeOutcome(subject(record, leg, target), outcome, name);
     const isFirstRun = leg === record;
     // Written together with the report, so a restart between the two cannot lose the plane step
-    if (isFirstRun && record.planeTarget !== undefined && name !== undefined && VERIFY_STEP_NAME.test(name)) record.verifyFailed = true;
+    if (isFirstRun && record.planeTarget !== undefined && outcome.kind === "failed" && failedAtVerify(record, outcome.step?.number)) {
+      record.verifyFailed = true;
+    }
     settle(record);
     log(`[sentinel-remediation] outcome of ${describe(requestOf(record, target))}: ${leg.report}`);
     await postReport(record, leg, target);
     if (isFirstRun) await runPlane(record);
+  }
+
+  /**
+   * Whether the step that failed is the verify step of the definition the execution RAN, which is the
+   * copy stored when it started, not whatever the job says now. Without a stored copy (a record from
+   * before the plane step existed) it is not known, and the plane step does not run.
+   */
+  function failedAtVerify(record: RemediationRecord, stepNumber: number | undefined): boolean {
+    if (stepNumber === undefined || record.steps === undefined) return false;
+    const name = record.steps[stepNumber - 1];
+    return name !== undefined && VERIFY_STEP_NAME.test(name) && Number(name.split(".")[0]) === stepNumber;
   }
 
   /** The window an execution is followed for: its job's own timeout and a grace, never past the ceiling. */
@@ -397,6 +412,7 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
           throw new DefinitionMismatch(`the job's timeout cannot be read, so the run could not be followed: ${errorMessage(err)}`);
         }
       }
+      if (leg === record) record.steps = [...definition.steps];
       const execution = await rundeck.runJob(job.id, {
         target: request.target,
         fingerprint: request.fingerprint,
@@ -430,6 +446,20 @@ export function createRemediator(deps: RemediatorDeps): Remediator {
   async function runPlane(record: RemediationRecord): Promise<void> {
     if (record.verifyFailed !== true || record.planeTarget === undefined || record.plane !== undefined) return;
     const target = record.planeTarget;
+    if (records.get(record.fingerprint) !== record) {
+      // A newer episode took the fingerprint's place while this run was followed: its alert is the one that decides
+      const text = `Plane step not run: a newer episode of this alert started while the platform controller's run was followed.`;
+      log(`[sentinel-remediation] ${text} (${describe(requestOf(record, target))})`);
+      if (record.incident !== undefined) {
+        const { incident } = record;
+        try {
+          await withCommentRetries(() => alongside.comment(incident, text), alongside.sleep);
+        } catch (err) {
+          log(`[sentinel-remediation] could not comment on ${incident} that the plane step was not run: ${errorMessage(err)}`);
+        }
+      }
+      return;
+    }
     const plane: PlaneStep = { target, outcome: "claimed", executionId: undefined, executionUrl: undefined, detail: undefined };
     record.plane = plane;
     try {

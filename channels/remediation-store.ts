@@ -56,6 +56,7 @@ export interface RemediationRecord {
   reported?: boolean; // the comment is on the issue
   planeTarget?: string; // sentinel_target_plane, once validated: what the plane step would act on
   verifyFailed?: boolean; // the first run ended failed at its verify step, so the plane step is due
+  steps?: string[]; // the step names of the job definition the first run started with, such as `4. verify`
   plane?: PlaneStep; // the plane step, present from the moment it is claimed
 }
 
@@ -120,7 +121,8 @@ function isRemediationRecord(value: unknown): value is RemediationRecord {
     isOptional(candidate.reported, "boolean") &&
     isOptional(candidate.planeTarget, "string") &&
     isOptional(candidate.verifyFailed, "boolean") &&
-    (candidate.plane === undefined || isPlaneStep(candidate.plane))
+    (candidate.steps === undefined || (Array.isArray(candidate.steps) && candidate.steps.every((step) => typeof step === "string")))
+    // `plane` is not judged here: a malformed one must not cost the record (see restorePlane)
   );
 }
 
@@ -129,7 +131,12 @@ function errorMessage(err: unknown): string {
 }
 
 /** Field by field, like the record: JSON drops undefined keys and unknown ones are left behind. */
-function restorePlane(plane: PlaneStep): PlaneStep {
+function restorePlane(plane: unknown, planeTarget: string | undefined): PlaneStep {
+  if (!isPlaneStep(plane)) {
+    // Whether it ran is not knowable: kept as a claim, which the next start reports as unknown and never re-runs
+    console.error(`[remediation-store] a plane step of a record is malformed; it is kept as an unknown outcome and not re-run`);
+    return { target: planeTarget ?? "unknown", outcome: "claimed", executionId: undefined, executionUrl: undefined, detail: undefined };
+  }
   return {
     target: plane.target,
     outcome: plane.outcome,
@@ -202,7 +209,8 @@ export function createRemediationStore(options: RemediationStoreOptions): Remedi
           ...(entry.reported === undefined ? {} : { reported: entry.reported }),
           ...(entry.planeTarget === undefined ? {} : { planeTarget: entry.planeTarget }),
           ...(entry.verifyFailed === undefined ? {} : { verifyFailed: entry.verifyFailed }),
-          ...(entry.plane === undefined ? {} : { plane: restorePlane(entry.plane) }),
+          ...(entry.steps === undefined ? {} : { steps: [...entry.steps] }),
+          ...(entry.plane === undefined ? {} : { plane: restorePlane(entry.plane, entry.planeTarget) }),
         });
       }
 

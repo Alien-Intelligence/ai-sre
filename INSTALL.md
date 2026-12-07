@@ -431,7 +431,11 @@ Since 0.12.0 the same channel also files an **SDS issue at alert creation** and 
   (logged). It runs at most once per episode: the claim (`plane`, with `verifyFailed`) is written to
   `data/sentinel-remediations.json` before Rundeck is asked, a restart resumes a half-done step and
   reports a claim that never reached Rundeck as unknown, never re-running it. Stage-1 alerts have no
-  plane step. Old records without these fields load unchanged.
+  plane step. Old records without these fields load unchanged, but a record without the stored step names (`steps`, the
+  definition the run started with, against which "failed at verify" is judged) never starts a plane step. A newer
+  episode of the same fingerprint that replaces the record while the old run is followed blocks that run's plane
+  step (commented as not run). A malformed `plane` entry on disk keeps the record and is reported as an unknown
+  outcome. Worst case per episode is about 2 x the 60-minute follow window, plus comment retries.
 
 Since 0.11.0 the signoz-webhook channel filters what reaches the session (alert-delivery.ts
 lists the order): one push per episode, no resolves, a 10-minute hold on legacy alerts, one
