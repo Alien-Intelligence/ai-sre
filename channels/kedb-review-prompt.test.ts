@@ -26,6 +26,7 @@ function statsWith(wrong: Wrong[]): KedbStats {
     exact: 5,
     family: 0,
     none: 5,
+    lookup_unavailable: 0,
     unreported: 0,
     match_rate: 0.5,
     predictions: { checked: 5, right: 3, precision: 0.6, refired_real: 0 },

@@ -18,11 +18,11 @@ skill. Pass the alert details as arguments, or use the channel event content.
    Read the project IDs from config/deployment.md (injected into your startup prompt).
 4. Pick the investigation guide:
    - `kedb_match` is `exact` or `family`: the KEDB entry at the `Full entry:` path.
-   - `kedb_match` is `none`: the playbook in `playbooks/` for the alert name (CLAUDE.md mapping).
+   - `kedb_match` is `none` or `unavailable`: the playbook in `playbooks/` for the alert name (CLAUDE.md mapping).
 5. Spawn the sub-agent **in the background** (`run_in_background: true`, `model: "sonnet"`) with
    this prompt structure, then end your turn: its report arrives as a notification, and until
    then you stay free for heartbeats and operators. Leave out the bracketed KEDB lines when
-   `kedb_match` is `none`, and the playbook lines when it is not:
+   `kedb_match` is `none` or `unavailable`, and the playbook lines when it is not:
 
 ```
 You are a sub-agent investigating an alert. Do the work directly — do NOT delegate further.
@@ -67,9 +67,11 @@ LAST: Log the result before returning:
     --verdict "<real|noise|false_positive|known_issue|flapping>" \
     --action "<auto_fixed|pending_escalation|ignored|monitoring>" \
     --cause "<brief cause>" \
-    --kedb-match "<kedb_match>" [--kedb-id "<kedb_id>" --kedb-rev "<kedb_rev>"] \
-    [--kedb-predicted-verdict "<v>" --kedb-predicted-action "<a>"] \
     [--corroboration '{"<check id>":"pass|fail|not-run"}']
+  The KEDB flags are filled from the channel's record of this fingerprint. Pass them only if log
+  refuses the row, and then ALL that apply, copied from the alert's meta: --kedb-match
+  "<kedb_match>" [--kedb-id --kedb-rev --kedb-predicted-verdict --kedb-predicted-action]. A KEDB
+  flag without --kedb-match is refused; the flags are never mixed with the record.
 
 Report back:
 - KEDB entry: <id or none>

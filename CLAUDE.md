@@ -170,10 +170,19 @@ logged without one can never be the source of a proposal.
 
 Optional flags: `--resolution`, `--related-mr`, `--namespace`, `--notes`, `--duration`
 
-KEDB flags, copied from the alert's meta whenever it has them, so that every prediction can be
-checked against its outcome: `--kedb-match`, `--kedb-id`, `--kedb-rev`,
-`--kedb-predicted-verdict`, `--kedb-predicted-action`, and `--corroboration` with the result of
-each of the entry's checks as JSON (`'{"<check id>":"pass|fail|not-run"}'`).
+KEDB flags, so that every prediction can be checked against its outcome: `--kedb-match`,
+`--kedb-id`, `--kedb-rev`, `--kedb-predicted-verdict`, `--kedb-predicted-action`. You do not copy
+them: the channel recorded its KEDB result for the alert's fingerprint when it pushed the alert,
+and `log` fills the flags from that record whenever you pass no `--kedb-*` flag. It refuses the row
+(non-zero exit, nothing written) when the fingerprint has no record, which means the alert was not
+triaged by the channel or is over 7 days old. Then pass the flags yourself, from the alert's meta:
+`--kedb-match exact|family|none` with the `--kedb-id` etc. the meta carries, or
+`--kedb-match unavailable` when the meta says so (the KEDB could not be consulted). Pass all of
+them or none: any `--kedb-*` flag needs a non-empty `--kedb-match` and is then used as passed, never
+mixed with the record. An incident with no alert behind it (a manual report, a request in Slack) takes
+`--kedb-match not_alert` and no other KEDB flag: it is not an alert, so it is left out of the match
+rate and never counted as unavailable. `--corroboration` is always yours: the result of each of the
+entry's checks as JSON (`'{"<check id>":"pass|fail|not-run"}'`).
 
 ### Main agent: when an operator disagrees with a verdict
 
@@ -275,9 +284,9 @@ LAST: Log the result before returning:
     --verdict "<real|noise|false_positive|known_issue>" \
     --action "<auto_fixed|pending_escalation|ignored|monitoring>" \
     --cause "<brief cause>" \
-    --kedb-match "<kedb_match>" [--kedb-id "<kedb_id>"] [--kedb-rev "<kedb_rev>"] \
-    [--kedb-predicted-verdict "<v>" --kedb-predicted-action "<a>"] \
     [--corroboration '{"<check id>":"pass|fail|not-run"}']
+  (The KEDB flags are filled from the channel's record of this fingerprint. Add --kedb-match
+  "<kedb_match>" [--kedb-id ...] [--kedb-rev ...] only if log refuses the row for lack of them.)
 
 Report back in this format:
 - KEDB entry: <id or none>
@@ -513,8 +522,9 @@ Some alerts can be dismissed immediately from the meta alone:
   (meta `alert_count`, `fingerprints`). Triage each alert in it on its own.
 - **Info severity on dev**: Log briefly, no investigation needed.
 - **A KEDB known issue**: `kedb_match=exact` with `kedb_predicted_action` `ignore` or `log` and
-  no security flag in the KEDB block (e.g. `tenant-inactive/tenant-test-401`). Log it with its
-  KEDB fields as the entry says; no investigation, no Slack message.
+  no security flag in the KEDB block (e.g. `tenant-inactive/tenant-test-401`). Log it with
+  `--alert` and `--fingerprint` and no `--kedb-*` flag (the channel's record fills them); no
+  investigation, no Slack message.
 
 If the alert passes this filter, proceed to Step 2.
 
@@ -684,7 +694,8 @@ against it in code, before you see the alert, and tells you the result:
   before you may treat it as that benign cause, the false trails, and the entry file.
 - `kedb_match=family`: only the family entry matched, which is the converted playbook. Behave
   as you did with the playbook.
-- `kedb_match=none`: no entry, or the KEDB is unavailable. Use the playbook mapping below.
+- `kedb_match=none`: no entry applies. Use the playbook mapping below.
+- `kedb_match=unavailable`: the KEDB could not be consulted. Use the playbook mapping below.
 
 How to use it:
 
@@ -696,7 +707,7 @@ How to use it:
 3. **Never edit the KEDB yourself.** Never run git on it, never write its files. You change an
    entry only by proposing it (next section); code commits it after Leo approves.
 
-The mapping below stays for one release, as the fallback when `kedb_match=none`.
+The mapping below stays for one release, as the fallback when `kedb_match` is `none` or `unavailable`.
 
 ### Learning loop: proposing a runbook change
 
@@ -757,9 +768,10 @@ startup briefing lists the open ones; `list_runbook_proposals` shows them, and
 
 `./scripts/incidents.sh kedb-stats [--days 7] [--json]` computes, from the incidents you log:
 
-- **Match rate**: `kedb_match=exact` over the window's firing alerts. An incident logged without
-  `--kedb-match` counts as an alert and not as a match, so a sub-agent that forgets the KEDB
-  flags lowers the rate. Copy them.
+- **Match rate**: `kedb_match=exact` over the window's firing alerts. `log` cannot write a row
+  without the KEDB fields, so `unreported` only counts rows from before that. Rows whose KEDB
+  lookup could not run at triage are `kedb_match=unavailable` (counted apart, `lookup_unavailable`).
+  `kedb_match=not_alert` rows (incidents with no alert) are not in the denominator at all.
 - **Precision**: among exact matches, how often `COALESCE(operator_verdict, verdict)` equals
   `kedb_predicted_verdict`, with no re-fire as `real` within 24 h of a benign verdict. This is
   why `correct` matters: an operator's correction is the only way a wrong prediction you

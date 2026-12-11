@@ -127,9 +127,9 @@ Add the public key as a **read-only deploy key** to these GitLab projects
 Then clone:
 
 ```bash
-# SRE agent
-git clone git@gitlab.com:alias3/datastreaming/tooling/claude-sre.git ~/sre-agent
-cd ~/sre-agent && npm install
+# SRE agent: not a git checkout. Copy the tree of the release commit (see "Deploying a release"):
+# on the operator machine, `git archive <release commit> | ssh sre-agent@<vm> 'mkdir -p ~/sre-agent && tar -x -C ~/sre-agent'`
+cd ~/sre-agent && npm ci --omit=dev
 
 # All DataStreaming repos (read-only, for git log/blame during investigations)
 mkdir -p ~/repos
@@ -252,8 +252,9 @@ cd ~/sre-agent && ./scripts/incidents.sh kedb-stats --days 7          # text
 It opens the database read-only and never creates or migrates it (a database without the KEDB columns
 is refused with the way out: run `incidents.sh briefing` once). The **match rate** is
 `kedb_match = 'exact'` over the window's firing alerts; an incident logged without `--kedb-match`
-counts as an alert, not as a match, and is reported as `unreported`: if that number is large the
-sub-agents are not copying the KEDB flags (CLAUDE.md, "Sub-agents: after investigating, log the result"), and the rate is understated.
+counts as an alert, not as a match, and is reported as `unreported`. `incidents.sh log` now refuses such a row
+(it fills the flags from the channel's triage record, CLAUDE.md "Sub-agents: after investigating, log the result"),
+so only rows from before that are `unreported`; a lookup that could not run is `lookup_unavailable`.
 Escalations avoided and stale entries also read the history of the sre-kedb checkout
 (`SRE_KEDB_DIR`); without it they are reported unavailable and the rest is still computed. The
 loop numbers read `data/kedb-proposals.json`; unreadable, they are reported unavailable.
@@ -713,7 +714,7 @@ consecutive minutes. The rules, all in `scripts/session-watchdog.sh`:
 - A corrupt restart history refuses every restart (and fails the unit) until it is fixed.
 
 The units run as `sre-agent`, with state in `/var/lib/sre-agent-watchdog` (created by systemd,
-`0750 sre-agent:sre-agent`). They run the script from the checkout, so `git pull` updates it.
+`0750 sre-agent:sre-agent`). They run the script from `~/sre-agent`, so a release deploy ("Deploying a release") updates it.
 
 ```bash
 cd ~/sre-agent
@@ -731,7 +732,7 @@ sudo systemctl start sre-agent-session-watchdog.service
 journalctl -u sre-agent-session-watchdog -n 5 --no-pager
 ```
 
-The unit expects the checkout at `/home/sre-agent/sre-agent` and the SigNoz channel on
+The unit expects the app directory at `/home/sre-agent/sre-agent` and the SigNoz channel on
 `127.0.0.1:8788`. If `SIGNOZ_WEBHOOK_PORT` is changed in `.env`, change `SRE_WATCHDOG_URL` in
 the unit with `sudo systemctl edit sre-agent-session-watchdog.service`.
 
@@ -808,14 +809,42 @@ sudo cat /var/lib/sre-agent-watchdog/last_restart
 # Which alerts were pushed, dropped as duplicates, held, dropped as flapping, and which resolves were answered (one line each)
 grep -E '\[signoz-webhook\] (pushed alert|dropped duplicate alert|holding|releasing|dropped flapping alert|dropped resolved alert|answered resolved alert)' /var/log/sre-agent/error.log | tail -20
 
-# Update CLAUDE.md from local
-cd /path/to/sre-agent && git push
-ssh sre-agent@$SRE_IP 'cd ~/sre-agent && git pull'
-pm2 restart sre-agent
-
-# Update channel code
-# Same as above — git push, git pull, pm2 restart
+# Update code, CLAUDE.md and scripts: see "Deploying a release" below
 ```
+
+## Deploying a release
+
+`~/sre-agent` on the VM is not a git checkout and nothing pulls it. A release is the tree of one
+commit of `main`, copied over the app directory. The runbook, with the pre-flight checks, the
+drills and the rollback of each release, is the deploy playbook
+(`ai-memories/tech/platform/synthetic-monitoring/playbooks/W1b-sre-bot-deploy.md`, §1); the
+shape of it is:
+
+```bash
+# Operator machine. NEW is the release commit on main, OLD the one running on the VM.
+mkdir -p "$S/export-new" "$S/export-old"
+git clone git@gitlab.com:alias3/datastreaming/tooling/claude-sre.git "$S/repo"
+git -C "$S/repo" archive "$NEW" | tar -x -C "$S/export-new"
+git -C "$S/repo" archive "$OLD" | tar -x -C "$S/export-old"
+(cd "$S/repo" && git checkout --detach "$NEW" && npm ci && npm run typecheck && npm test)   # abort on any red
+
+# Drift: the VM must still equal the OLD release. Any file listed means a hand edit: stop and diff it.
+rsync -rcn --itemize-changes "$S/export-old/" "${VM}:sre-agent/" | grep -v '^\.d'
+
+# Backup on the VM, without node_modules; it holds .env and data/, so keep it mode 600.
+ssh "$VM" 'TS=$(date -u +%Y%m%dT%H%M%SZ) && tar -C ~ --exclude=sre-agent/node_modules -czf ~/backups/sre-agent-$TS.tgz sre-agent && chmod 600 ~/backups/*'
+
+# Copy. No --delete: .env, data/, config/ and the other VM-only files must stay.
+rsync -rlpc --itemize-changes "$S/export-new/" "${VM}:sre-agent/"
+rsync -rcn --itemize-changes "$S/export-new/" "${VM}:sre-agent/" | grep -v '^\.d'   # empty now
+ssh "$VM" 'cd sre-agent && npm ls --omit=dev --depth=0 > /dev/null && echo prod-deps-ok'
+
+ssh "$VM" 'pm2 restart sre-agent'   # by name; the session answers /health/session again after about 80 s
+```
+
+Run `npm ci` on the VM only when `package-lock.json` changed beyond its `version`. A change under
+`provision/` (systemd units, Caddy) needs its own step: the playbook says which. Rolling back is the
+same rsync from the OLD export, plus removing the files the release added.
 
 ## Current Deployment
 

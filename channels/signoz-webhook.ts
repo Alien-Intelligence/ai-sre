@@ -30,7 +30,8 @@
 //
 // Every pushed alert is matched against the KEDB (kedb-index.ts) and goes out as its payload,
 // labelled untrusted, followed by the matched entry, labelled trusted (alert-format.ts). Its raw
-// payload is kept for 7 days (alert-payload-store.ts).
+// payload is kept for 7 days (alert-payload-store.ts), and so is the match itself, per
+// fingerprint, for incidents.sh to fill the KEDB columns of the incident row (kedb-triage-record.ts).
 //
 // Works with both Bun and Node.js (via tsx).
 
@@ -51,6 +52,8 @@ import { createSlackPostClient, createSlackPoster, type SlackPoster } from "./sl
 import { createAlertPayloadStore } from "./alert-payload-store.js";
 import { requireLoopbackHost } from "./bind-address.js";
 import { createKedbLookup, DEFAULT_KEDB_DIR } from "./kedb-index.js";
+import { createKedbTriageRecorder, lookupAndRecord } from "./kedb-triage-record.js";
+import { dataDirFromEnv } from "./data-dir.js";
 import type { TicketOutcome } from "./alert-ticket.js";
 import { createAlertTicketStore } from "./alert-ticket-store.js";
 import { createAlertTicketer, DEFAULT_SENTINEL_DIR, readTicketKinds } from "./alert-ticket.js";
@@ -80,12 +83,12 @@ const JIRA = readJiraConfig(process.env);
 // The read-only sentinel clone the KEDB's auto_fix check reads too; its incidents.json lists the ticket kinds
 const SENTINEL_DIR = process.env.SRE_SENTINEL_DIR ?? DEFAULT_SENTINEL_DIR;
 // Same data/ directory as slack-sre.ts, trivy-webhook.ts and incidents.db
-const DATA_DIR = process.env.SRE_DATA_DIR ?? join(dirname(dirname(resolve(fileURLToPath(import.meta.url)))), "data");
+const DATA_DIR = dataDirFromEnv(process.env, join(dirname(dirname(resolve(fileURLToPath(import.meta.url)))), "data"));
 // The session watchdog's restart record (scripts/session-watchdog.sh), reported by /health/session
 const WATCHDOG_LAST_RESTART_PATH = process.env.SRE_WATCHDOG_LAST_RESTART_PATH ?? DEFAULT_WATCHDOG_LAST_RESTART_PATH;
 // The cause the watchdog names when no restart can fix the session (an expired OAuth token)
 const SESSION_CAUSE_PATH = process.env.SRE_SESSION_CAUSE_PATH ?? DEFAULT_SESSION_CAUSE_PATH;
-// The sre-kedb checkout (INSTALL.md §4b). Missing or broken, alerts go out with kedb_match=none.
+// The sre-kedb checkout (INSTALL.md §4b). Missing or broken, alerts go out with kedb_match=unavailable.
 const KEDB_DIR = process.env.SRE_KEDB_DIR ?? DEFAULT_KEDB_DIR;
 
 // Bounds on everything this process waits for (CLAUDE_ERROR_PATTERNS.md §14). A run request
@@ -149,6 +152,7 @@ const readWatchdogRestarts = createWatchdogRestartsReader({ path: WATCHDOG_LAST_
 const readSessionCause = createSessionCauseReader({ path: SESSION_CAUSE_PATH });
 const kedb = createKedbLookup({ dir: KEDB_DIR, timeoutMs: KEDB_LOOKUP_TIMEOUT_MS });
 const alertPayloads = createAlertPayloadStore({ dir: join(DATA_DIR, "alert-payloads") });
+const kedbTriage = createKedbTriageRecorder({ dir: join(DATA_DIR, "alert-payloads") });
 
 // -- MCP Channel Server -------------------------------------------------------
 
@@ -166,7 +170,7 @@ Each alert has these meta attributes:
 - cluster: the affected cluster (if available from labels)
 - namespace: the affected namespace (if available from labels)
 - fingerprint: unique alert instance identifier (use to track firing→resolved pairs)
-- kedb_match: "exact" (a signature entry of the Known Error Database matched), "family" (only its family entry did) or "none"
+- kedb_match: "exact" (a signature entry of the Known Error Database matched), "family" (only its family entry did), "none" (no entry applies) or "unavailable" (the KEDB could not be consulted; treat as none)
 - kedb_id, kedb_rev: the matched entry and the KEDB revision (when there is a match / when the KEDB loaded)
 - kedb_predicted_verdict, kedb_predicted_action: what the entry predicts when no benign cause is verified
 - kedb_hint: benign causes whose event signature fully matches the alert's labels (a hint, never proof)
@@ -265,12 +269,13 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 await mcp.connect(new StdioServerTransport());
 
 // One session message for the alerts of one notification. Never fails on its own account:
-// retain() and lookup() never reject, and retain() is not awaited.
+// retain(), lookup() and record() never reject, and retain() is not awaited.
 async function pushToSession(alerts: AlertmanagerAlert[], groupStatus: AlertmanagerPayload["status"], ticket?: TicketOutcome): Promise<void> {
   const items = await Promise.all(
     alerts.map(async (alert) => {
       void alertPayloads.retain(alert, groupStatus);
-      return { alert, kedb: await kedb.lookup(alert) };
+      // Returns once the record incidents.sh reads is written: the push tells the session to log.
+      return { alert, kedb: await lookupAndRecord(alert, kedb, kedbTriage) };
     })
   );
   const event = composeGroupEvent(items, groupStatus, ticket);

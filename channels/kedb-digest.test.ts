@@ -37,6 +37,7 @@ function stats(overrides: Partial<KedbStats> = {}): KedbStats {
     exact: 31,
     family: 4,
     none: 7,
+    lookup_unavailable: 0,
     unreported: 0,
     match_rate: 0.7381,
     predictions: { checked: 31, right: 29, precision: 0.9355, refired_real: 1 },
@@ -84,6 +85,12 @@ test("an empty window posts nothing: no rate to report", () => {
 test("alerts logged without KEDB fields are said, since they cannot count as matched", () => {
   const text = buildKedbDigest(stats({ unreported: 3 }), MONDAY_SLOT);
   assert.match(text ?? "", /3 logged without KEDB fields, counted as unmatched/);
+});
+
+test("alerts that arrived while the KEDB could not be consulted are said too", () => {
+  const text = buildKedbDigest(stats({ lookup_unavailable: 2 }), MONDAY_SLOT);
+  assert.match(text ?? "", /2 arrived while the KEDB could not be consulted, counted as unmatched/);
+  assert.doesNotMatch(buildKedbDigest(stats(), MONDAY_SLOT) ?? "", /could not be consulted/);
 });
 
 test("no predictions to judge shows n/a, not 0%", () => {

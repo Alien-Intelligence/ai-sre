@@ -15,7 +15,7 @@
 //   4. none.
 //
 // Fail open: a missing checkout, an unreadable HEAD, a slow disk or a broken entry never
-// blocks or delays an alert beyond the lookup bound. The alert goes out with kedb_match=none
+// blocks or delays an alert beyond the lookup bound. The alert goes out with kedb_match=unavailable
 // and the agent falls back to playbooks/.
 //
 // The index is reloaded when the checkout's HEAD sha changes (two small file reads per alert),
@@ -407,9 +407,13 @@ export function matchAlert(index: KedbIndex, alert: KedbAlert): KedbMatch {
 
 const SHORT_REV = 7;
 
-/** Channel meta for the match (underscored keys only: Claude Code drops hyphenated ones). */
+/**
+ * Channel meta for the match (underscored keys only: Claude Code drops hyphenated ones). A lookup
+ * that could not run says "unavailable", never "none": the agent copies this value into its
+ * incident row, and "none" would claim that no entry applies.
+ */
 export function kedbMeta(match: KedbMatch): Record<string, string> {
-  if (match.kind === "unavailable") return { kedb_match: "none" };
+  if (match.kind === "unavailable") return { kedb_match: "unavailable" };
   const meta: Record<string, string> = { kedb_match: match.kind, kedb_rev: match.rev.slice(0, SHORT_REV) };
   if (match.kind === "none") return meta;
 
@@ -423,6 +427,16 @@ export function kedbMeta(match: KedbMatch): Record<string, string> {
     if (full.length > 0) meta.kedb_hint = full.join(",");
   }
   return meta;
+}
+
+/**
+ * What incidents.sh reads back for an alert's incident row: the meta the session was pushed,
+ * without the hint, which is advice for the investigation and not a column.
+ */
+export function kedbTriageFields(match: KedbMatch): Record<string, string> {
+  const fields = kedbMeta(match);
+  delete fields.kedb_hint;
+  return fields;
 }
 
 function bytes(text: string): number {

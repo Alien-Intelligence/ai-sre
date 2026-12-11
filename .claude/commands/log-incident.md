@@ -28,6 +28,21 @@ by the main agent for manual logging.
   --duration "Investigation duration in seconds"
 ```
 
+## KEDB fields
+
+Every row carries its KEDB fields, and `log` refuses a row without them. For an alert, leave the
+`--kedb-*` flags out: they are filled from the channel's record of that fingerprint's triage
+(`exact`, `family`, `none`, or `unavailable` when the KEDB could not be consulted). If the channel has
+no record (older than 7 days, or never triaged), pass them yourself, all of them: `--kedb-match`
+(required with any other `--kedb-*` flag, never empty) and the `--kedb-id`, `--kedb-rev`,
+`--kedb-predicted-verdict`, `--kedb-predicted-action` the alert's meta carries. The two sources are
+never mixed.
+
+An incident with no alert behind it (a manual report, a request in Slack) is not an alert and has no
+triage: log it with `--kedb-match not_alert` and no other `--kedb-*` flag. It is left out of the
+KEDB match rate, and is never counted as "unavailable". `not_alert` is refused for a fingerprint the
+channel triaged.
+
 ## Verdict values
 
 | Verdict | When to use |

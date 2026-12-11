@@ -44,6 +44,7 @@ const KedbStatsSchema = z
     exact: Count,
     family: Count,
     none: Count,
+    lookup_unavailable: Count,
     unreported: Count,
     match_rate: z.number().min(0).max(1).nullable(),
     predictions: z.object({ checked: Count, right: Count, precision: z.number().min(0).max(1).nullable(), refired_real: Count }),
@@ -175,6 +176,9 @@ export function buildKedbDigest(stats: KedbStats, now: number): string | undefin
   ];
   if (stats.unreported > 0) {
     lines.push(`${stats.unreported} logged without KEDB fields, counted as unmatched.`);
+  }
+  if (stats.lookup_unavailable > 0) {
+    lines.push(`${stats.lookup_unavailable} arrived while the KEDB could not be consulted, counted as unmatched.`);
   }
 
   const { unavailable } = stats;
