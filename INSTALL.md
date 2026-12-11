@@ -240,6 +240,31 @@ What the loop writes on the VM: `data/kedb-proposals.json` (the proposals, writt
 if it is ever unreadable the loop turns itself off and the briefing says why, rather than
 reusing `KB-<n>` numbers) and `data/kedb-stage/` (scratch copies for diffs and lint runs).
 
+### Measuring the KEDB: `kedb-stats` and the weekly digest
+
+Since 0.15.0 the KEDB's match rate is measured from `data/incidents.db` (plan §6):
+
+```bash
+cd ~/sre-agent && ./scripts/incidents.sh kedb-stats --days 7          # text
+./scripts/incidents.sh kedb-stats --days 7 --json                      # what the digest reads
+```
+
+It opens the database read-only and never creates or migrates it (a database without the KEDB columns
+is refused with the way out: run `incidents.sh briefing` once). The **match rate** is
+`kedb_match = 'exact'` over the window's firing alerts; an incident logged without `--kedb-match`
+counts as an alert, not as a match, and is reported as `unreported`: if that number is large the
+sub-agents are not copying the KEDB flags (CLAUDE.md, "Sub-agents: after investigating, log the result"), and the rate is understated.
+Escalations avoided and stale entries also read the history of the sre-kedb checkout
+(`SRE_KEDB_DIR`); without it they are reported unavailable and the rest is still computed. The
+loop numbers read `data/kedb-proposals.json`; unreadable, they are reported unavailable.
+
+`slack-sre` posts the same numbers as one top-level message, no mention, on **Monday at 08:00
+UTC** (`KEDB_DIGEST_HOUR_UTC`, default 8). When it last went out is in
+`data/slack-kedb-digest.json`, so the nightly restart neither skips nor repeats it. A deployment
+with no such file posts the first digest at once rather than waiting for Monday. A week with no
+alerts posts nothing. If the numbers cannot be computed three times in a row (the log has each
+reason, prefixed `[kedb-digest]`) it posts a one-line warning and tries again next Monday.
+
 Since 0.9.1 the loop also reads `data/incidents.db` (read-only, through `sqlite3`): a
 proposal's `fingerprint` must be the one its incident was logged with. A proposal whose
 fingerprint has no kept raw payload (older than 7 days, or than 0.8.0) is refused unless an
@@ -350,6 +375,7 @@ cp .env.example .env
 # JIRA_BASE_URL / JIRA_USER_EMAIL / JIRA_API_TOKEN: an Atlassian API token for an account
 #   that can create and comment on SDS issues (the Trivy channel files one ticket per image)
 # TRIVY_DIGEST_HOUR_UTC: hour of the daily Trivy digest, 0-23 (default 7)
+# KEDB_DIGEST_HOUR_UTC: hour (UTC, Mondays) of the weekly KEDB digest, 0-23 (default 8)
 # ACK_DELAY_MS / OPERATOR_FOLLOWUP_MS: when the channel posts "On it" for a quiet agent (default
 #   20000), and when after that it says there is still no answer (default 300000); see .env.example
 # RUNDECK_URL / RUNDECK_API_TOKEN: VM-A's Rundeck over WireGuard and the `sre-agent` token
