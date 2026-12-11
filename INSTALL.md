@@ -822,6 +822,7 @@ shape of it is:
 
 ```bash
 # Operator machine. NEW is the release commit on main, OLD the one running on the VM.
+mkdir -p "$S/export-new" "$S/export-old"
 git clone git@gitlab.com:alias3/datastreaming/tooling/claude-sre.git "$S/repo"
 git -C "$S/repo" archive "$NEW" | tar -x -C "$S/export-new"
 git -C "$S/repo" archive "$OLD" | tar -x -C "$S/export-old"
@@ -836,6 +837,7 @@ ssh "$VM" 'TS=$(date -u +%Y%m%dT%H%M%SZ) && tar -C ~ --exclude=sre-agent/node_mo
 # Copy. No --delete: .env, data/, config/ and the other VM-only files must stay.
 rsync -rlpc --itemize-changes "$S/export-new/" "${VM}:sre-agent/"
 rsync -rcn --itemize-changes "$S/export-new/" "${VM}:sre-agent/" | grep -v '^\.d'   # empty now
+ssh "$VM" 'cd sre-agent && npm ls --omit=dev --depth=0 > /dev/null && echo prod-deps-ok'
 
 ssh "$VM" 'pm2 restart sre-agent'   # by name; the session answers /health/session again after about 80 s
 ```
