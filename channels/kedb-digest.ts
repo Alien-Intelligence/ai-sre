@@ -63,7 +63,15 @@ const KedbStatsSchema = z
         total: z.number(),
       })
       .nullable(),
-    wrong: z.array(z.object({ entry_id: Entry, mispredictions: Count, open_proposal: z.string().nullable() })),
+    wrong: z.array(
+      z.object({
+        entry_id: Entry,
+        kedb_rev: z.string().nullable(),
+        mispredictions: Count,
+        incident_ids: z.array(Count),
+        open_proposal: z.string().nullable(),
+      }),
+    ),
     stale: z.array(Entry).nullable(),
     stale_days: Count,
     uncovered_min_fires: Count,
@@ -78,7 +86,12 @@ const KedbStatsSchema = z
       })
       .nullable(),
     uncovered: z.array(z.object({ alert_name: z.string(), location: z.string(), fires: Count })),
-    unavailable: z.object({ kedb: z.string().nullable(), loop: z.string().nullable() }),
+    unavailable: z.object({
+      kedb: z.string().nullable(),
+      avoided: z.string().nullable(),
+      stale: z.string().nullable(),
+      loop: z.string().nullable(),
+    }),
   })
   .strict();
 export type KedbStats = z.infer<typeof KedbStatsSchema>;
@@ -147,8 +160,12 @@ export function buildKedbDigest(stats: KedbStats, now: number): string | undefin
     lines.push(`${stats.unreported} logged without KEDB fields, counted as unmatched.`);
   }
 
+  const { unavailable } = stats;
   if (stats.escalations_avoided === null) {
-    lines.push(`:warning: Escalations avoided and stale entries unavailable: ${esc(stats.unavailable.kedb ?? "reason not reported")}`);
+    const shared = stats.stale === null && unavailable.stale === unavailable.avoided;
+    lines.push(
+      `:warning: Escalations avoided${shared ? " and stale entries" : ""} unavailable: ${esc(unavailable.avoided ?? unavailable.kedb ?? "reason not reported")}`,
+    );
   } else {
     const named = stats.escalations_avoided.entries
       .filter((e) => e.avoided !== 0)
@@ -178,6 +195,9 @@ export function buildKedbDigest(stats: KedbStats, now: number): string | undefin
     );
   }
 
+  if (stats.stale === null && !(stats.escalations_avoided === null && unavailable.stale === unavailable.avoided)) {
+    lines.push(`:warning: Stale entries unavailable: ${esc(unavailable.stale ?? unavailable.kedb ?? "reason not reported")}`);
+  }
   if (stats.stale !== null && stats.stale.length > 0) {
     const extra = stats.stale.length > STALE_NAMED ? `, +${stats.stale.length - STALE_NAMED} more` : "";
     lines.push(`Stale (no match in ${stats.stale_days} days): ${stats.stale.slice(0, STALE_NAMED).map(esc).join(", ")}${extra}`);

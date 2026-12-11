@@ -15,6 +15,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sampleProposal } from "../channels/kedb-test-fixtures.js";
 
+function query(db: string, sql: string): string {
+  return spawnSync("sqlite3", [db, sql], { encoding: "utf8" }).stdout.trim();
+}
+
 const SCRIPT = "scripts/incidents.sh";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
@@ -34,6 +38,7 @@ interface Row {
   status?: string;
   match?: "exact" | "family" | "none" | null;
   id?: string;
+  rev?: string;
   predicted?: string;
   operator?: string;
 }
@@ -43,7 +48,7 @@ function insert(db: string, rows: Row[]): void {
   const sql = rows
     .map(
       (r) =>
-        `INSERT INTO incidents (created_at, alert_name, fingerprint, severity, status, cluster, service, verdict, action, kedb_id, kedb_match, kedb_predicted_verdict, operator_verdict) VALUES (${lit(iso(r.at))}, ${lit(r.alert)}, ${lit(r.fp ?? "")}, 'warning', ${lit(r.status ?? "firing")}, ${lit(r.cluster ?? "platform-prod")}, ${lit(r.service ?? "svc")}, ${lit(r.verdict)}, ${lit(r.action ?? "ignored")}, ${lit(r.id)}, ${lit(r.match)}, ${lit(r.predicted)}, ${lit(r.operator)});`,
+        `INSERT INTO incidents (created_at, alert_name, fingerprint, severity, status, cluster, service, verdict, action, kedb_id, kedb_rev, kedb_match, kedb_predicted_verdict, operator_verdict) VALUES (${lit(iso(r.at))}, ${lit(r.alert)}, ${lit(r.fp ?? "")}, 'warning', ${lit(r.status ?? "firing")}, ${lit(r.cluster ?? "platform-prod")}, ${lit(r.service ?? "svc")}, ${lit(r.verdict)}, ${lit(r.action ?? "ignored")}, ${lit(r.id)}, ${lit(r.rev)}, ${lit(r.match)}, ${lit(r.predicted)}, ${lit(r.operator)});`,
     )
     .join("\n");
   const result = spawnSync("sqlite3", ["-bail", db], { input: sql, encoding: "utf8" });
@@ -165,9 +170,25 @@ test("precision counts an operator correction and a re-fire as real against the 
   assert.deepEqual(predictions, { checked: 4, right: 2, precision: 0.5, refired_real: 1 });
 });
 
-test("an entry with two mispredictions is listed as wrong, with its open proposal", () => {
-  const { wrong } = statsJson(fixture());
-  assert.deepEqual(wrong, [{ entry_id: TENANT, mispredictions: 2, open_proposal: "KB-2" }]);
+test("an entry revision with two mispredictions is listed as wrong, with its open proposal and the incidents", () => {
+  const env = fixture();
+  const { wrong } = statsJson(env);
+  const ids = query(env.db, "SELECT id FROM incidents WHERE alert_name = 'Tenant Inactive' AND fingerprint IN ('tb','tc') AND verdict = 'noise' ORDER BY id;")
+    .split("\n")
+    .map(Number);
+  assert.deepEqual(wrong, [{ entry_id: TENANT, kedb_rev: null, mispredictions: 2, incident_ids: ids, open_proposal: "KB-2" }]);
+});
+
+test("mispredictions are counted per entry revision: a revised entry starts again from zero", () => {
+  const env = scratch();
+  makeKedb(env.kedb, { [TENANT]: 40 });
+  const wrongRow = (at: number, rev: string): Row => ({ at, alert: "Tenant Inactive", verdict: "real", match: "exact", id: TENANT, rev, predicted: "noise" });
+  insert(env.db, [wrongRow(1 * DAY_MS, "aaaaaaa"), wrongRow(2 * DAY_MS, "aaaaaaa"), wrongRow(3 * DAY_MS, "bbbbbbb")]);
+  const { wrong } = statsJson(env);
+  assert.deepEqual(
+    wrong.map((w: { kedb_rev: string; mispredictions: number }) => [w.kedb_rev, w.mispredictions]),
+    [["aaaaaaa", 2]],
+  );
 });
 
 test("escalations avoided: baseline rate times matched fires, minus actual, unclipped; no baseline is said, not zeroed", () => {
@@ -297,4 +318,78 @@ test("--days must be a positive integer", () => {
     assert.notEqual(result.status, 0, bad);
     assert.match(result.stderr, /--days/, bad);
   }
+});
+
+
+test("a renamed entry keeps the age of the file it was renamed from, so it can still go stale", () => {
+  const env = scratch();
+  makeKedb(env.kedb, { "a/keep": 60, "a/old": 60 });
+  git(env.kedb, 50 * DAY_MS, "mv", "entries/a/old.md", "entries/a/renamed.md");
+  git(env.kedb, 50 * DAY_MS, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "rename");
+  insert(env.db, [{ at: 1 * DAY_MS, alert: "Keep", verdict: "noise", match: "exact", id: "a/keep", predicted: "noise" }]);
+  assert.deepEqual(statsJson(env).stale, ["a/renamed"]);
+});
+
+test("a git warning on stderr does not break the run, and is not read as history", () => {
+  const env = fixture();
+  const result = spawnSync("bash", [SCRIPT, "kedb-stats", "--json"], {
+    env: { ...process.env, INCIDENTS_DB: env.db, SRE_KEDB_DIR: env.kedb, GIT_TRACE: "1" },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const out = JSON.parse(result.stdout);
+  assert.deepEqual(out.stale, ["old/unused"]);
+  assert.equal(out.unavailable.kedb, null);
+});
+
+test("a KEDB checkout with no commit history is stated, not a failure of the whole run", () => {
+  const env = fixture();
+  const bare = join(env.dir, "nohistory");
+  mkdirSync(join(bare, "entries", "x"), { recursive: true });
+  writeFileSync(join(bare, "entries", "x", "y.md"), "---\nid: x/y\n---\n");
+  git(bare, 0, "init", "-q", "-b", "main");
+  const result = spawnSync("bash", [SCRIPT, "kedb-stats", "--json"], {
+    env: { ...process.env, INCIDENTS_DB: env.db, SRE_KEDB_DIR: bare },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const out = JSON.parse(result.stdout);
+  assert.equal(out.match_rate, 0.4);
+  assert.deepEqual(out.stale, []);
+  assert.deepEqual(out.escalations_avoided.entries, []);
+  assert.ok(out.escalations_avoided.skipped.length > 0);
+  assert.match(out.escalations_avoided.skipped[0].reason, /no commit/);
+});
+
+test("a KEDB directory git cannot read turns only the git metrics unavailable, each with its reason", () => {
+  const env = fixture();
+  const notGit = join(env.dir, "notgit");
+  mkdirSync(join(notGit, "entries"), { recursive: true });
+  const result = spawnSync("bash", [SCRIPT, "kedb-stats", "--json"], {
+    env: { ...process.env, INCIDENTS_DB: env.db, SRE_KEDB_DIR: notGit, GIT_CEILING_DIRECTORIES: env.dir },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const out = JSON.parse(result.stdout);
+  assert.equal(out.match_rate, 0.4);
+  assert.equal(out.escalations_avoided, null);
+  assert.equal(out.stale, null);
+  assert.match(out.unavailable.avoided, /git|history/i);
+  assert.match(out.unavailable.stale, /git|history/i);
+  assert.equal(out.predictions.checked, 4);
+});
+
+test("pending_escalation counts as escalated: the page was owed, so it is not an escalation avoided", () => {
+  const env = fixture();
+  insert(env.db, [{ at: 1 * HOUR_MS, alert: "Tenant Inactive", fp: "tp", verdict: "real", action: "pending_escalation", match: "exact", id: TENANT, predicted: "noise" }]);
+  const tenant = statsJson(env).escalations_avoided.entries.find((e: { entry_id: string }) => e.entry_id === TENANT);
+  assert.equal(tenant.matched_fires, 4);
+  assert.equal(tenant.actual_escalations, 1);
+  assert.equal(tenant.expected, 2);
+  assert.equal(tenant.avoided, 1);
+  // and in the baseline: a pending_escalation there is an escalation too
+  insert(env.db, [{ at: 55 * DAY_MS, alert: "Tenant Inactive", verdict: "real", action: "pending_escalation" }]);
+  const again = statsJson(env).escalations_avoided.entries.find((e: { entry_id: string }) => e.entry_id === TENANT);
+  assert.equal(again.baseline_fires, 5);
+  assert.equal(again.baseline_escalations, 3);
 });

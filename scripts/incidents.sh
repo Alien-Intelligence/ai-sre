@@ -216,9 +216,11 @@ require_page() {
 #   as real (same fingerprint, or same alert and cluster) within 24 h of a benign verdict.
 # - escalations avoided, per entry: (escalated / fired of its alerts in the 30 days before the
 #   entry's first commit) x matched fires since, minus the escalations those fires actually
-#   needed. Never clipped at zero. An entry whose alert did not fire in that baseline, or that
+#   needed. `escalated` and `pending_escalation` both count as escalations: a sub-agent logs
+#   the latter, and the page it asked for was owed all the same. Never clipped at zero. An entry whose alert did not fire in that baseline, or that
 #   has no commit in the KEDB's history, is listed as skipped, not counted as zero.
-# - wrong: entries with at least KEDB_WRONG_MIN mispredictions in the window.
+# - wrong: entry revisions (kedb_id, kedb_rev) with at least KEDB_WRONG_MIN mispredictions in
+#   the window; a revised entry starts again from zero. Lists the incident ids.
 # - stale: entries on disk first committed over KEDB_STALE_DAYS ago with no match since.
 # - loop: proposals created in the window, from the store slack-sre keeps.
 readonly KEDB_BASELINE_DAYS=30
@@ -228,6 +230,7 @@ readonly KEDB_UNCOVERED_MIN_FIRES=3
 readonly KEDB_UNCOVERED_LISTED=5
 readonly KEDB_OPEN_PROPOSALS='["pending","approved","failed","stale"]'
 readonly SQL_TS_FORMAT='%Y-%m-%dT%H:%M:%SZ'
+readonly KEDB_ESCALATED="('escalated','pending_escalation')"
 readonly KEDB_BENIGN="('noise','false_positive','known_issue')"
 
 # The proposal store's numbers for kedb-stats: what was proposed in the window, what is open, and
@@ -314,7 +317,7 @@ kedb_stats() {
     # agent's) differs from the entry's prediction, or the alert re-fired as real within 24 h
     # of a benign verdict.
     local judged="WITH exact_rows AS (
-        SELECT i.kedb_id AS kedb_id, COALESCE(i.operator_verdict, i.verdict) AS effective, i.kedb_predicted_verdict AS predicted,
+        SELECT i.id AS id, i.kedb_id AS kedb_id, i.kedb_rev AS kedb_rev, COALESCE(i.operator_verdict, i.verdict) AS effective, i.kedb_predicted_verdict AS predicted,
             (COALESCE(i.operator_verdict, i.verdict) IN ${KEDB_BENIGN} AND EXISTS (
                 SELECT 1 FROM incidents r
                 WHERE r.id != i.id AND COALESCE(r.operator_verdict, r.verdict) = 'real'
@@ -322,22 +325,41 @@ kedb_stats() {
                   AND ((i.fingerprint != '' AND r.fingerprint = i.fingerprint) OR (r.alert_name = i.alert_name AND r.cluster = i.cluster)))) AS refired
         FROM incidents i
         WHERE i.status = 'firing' AND i.created_at > ${since_sql} AND i.kedb_match = 'exact' AND i.kedb_predicted_verdict IS NOT NULL
-    ), judged AS (SELECT kedb_id, refired, (effective != predicted OR refired) AS wrong FROM exact_rows)"
+    ), judged AS (SELECT id, kedb_id, kedb_rev, refired, (effective != predicted OR refired) AS wrong FROM exact_rows)"
     predictions="$(sql_run -readonly <<< "${judged} SELECT json_object('checked', COUNT(*), 'right', COALESCE(SUM(NOT wrong), 0), 'precision', CASE WHEN COUNT(*) > 0 THEN round(1.0 * SUM(NOT wrong) / COUNT(*), 4) END, 'refired_real', COALESCE(SUM(refired), 0)) FROM judged;")" || exit 1
-    wrong="$(sql_run -readonly <<< "${judged} SELECT json_group_array(json_object('entry_id', kedb_id, 'mispredictions', n)) FROM (SELECT kedb_id, SUM(wrong) AS n FROM judged GROUP BY kedb_id HAVING SUM(wrong) >= ${KEDB_WRONG_MIN});")" || exit 1
+    wrong="$(sql_run -readonly <<< "${judged} SELECT json_group_array(json_object('entry_id', kedb_id, 'kedb_rev', kedb_rev, 'mispredictions', n, 'incident_ids', json(ids))) FROM (SELECT kedb_id, kedb_rev, SUM(wrong) AS n, (SELECT json_group_array(id) FROM (SELECT j2.id AS id FROM judged j2 WHERE j2.kedb_id = judged.kedb_id AND j2.kedb_rev IS judged.kedb_rev AND j2.wrong ORDER BY j2.id)) AS ids FROM judged GROUP BY kedb_id, kedb_rev HAVING SUM(wrong) >= ${KEDB_WRONG_MIN});")" || exit 1
     uncovered="$(sql_run -readonly <<< "SELECT json_group_array(json_object('alert_name', alert_name, 'location', location, 'fires', fires)) FROM (SELECT alert_name, COALESCE(NULLIF(service, ''), NULLIF(cluster, ''), '?') AS location, COUNT(*) AS fires FROM incidents WHERE ${window} AND kedb_match = 'none' GROUP BY alert_name, location HAVING COUNT(*) >= ${KEDB_UNCOVERED_MIN_FIRES} ORDER BY fires DESC, alert_name LIMIT ${KEDB_UNCOVERED_LISTED});")" || exit 1
 
-    # The KEDB checkout: when each entry was first committed. Gone or unreadable, the two
-    # metrics that need it say so; nothing is guessed from the database instead.
-    local kedb_dir="${SRE_KEDB_DIR:-/home/sre-agent/kedb}" kedb_error="" first_commits="" avoided="null" stale="null"
+    # The KEDB checkout: when each entry was first committed. Each of the two metrics that need
+    # it fails on its own, with its reason in `unavailable`, and the reason goes to stderr too;
+    # nothing is guessed from the database instead. git's stderr is kept apart from what it
+    # prints: a warning is not history.
+    local kedb_dir="${SRE_KEDB_DIR:-/home/sre-agent/kedb}" first_commits="" avoided="null" stale="null"
+    local avoided_error="" stale_error="" kedb_error="" err_file
+    err_file="$(mktemp)" || { echo "kedb-stats: cannot create a temporary file" >&2; exit 1; }
     if [ ! -d "$kedb_dir/entries" ]; then
         kedb_error="no KEDB checkout at ${kedb_dir} (SRE_KEDB_DIR)"
-    elif ! first_commits="$(kedb_first_commits "$kedb_dir" 2>&1)"; then
-        kedb_error="cannot read the KEDB history in ${kedb_dir}: ${first_commits:0:200}"
+        avoided_error="$kedb_error"
+        stale_error="$kedb_error"
+    elif ! first_commits="$(kedb_first_commits "$kedb_dir" 2> "$err_file")"; then
+        kedb_error="cannot read the KEDB git history in ${kedb_dir}: $(head -c 200 "$err_file" | tr '\n' ' ')"
+        avoided_error="$kedb_error"
+        stale_error="$kedb_error"
     else
-        avoided="$(kedb_escalations_avoided "$first_commits" "$window" "$matched")" || exit 1
-        stale="$(kedb_stale_entries "$first_commits" "$matched" "$days")" || exit 1
+        [ ! -s "$err_file" ] || echo "kedb-stats: git said, reading ${kedb_dir}: $(head -c 300 "$err_file" | tr '\n' ' ')" >&2
+        if ! avoided="$(kedb_escalations_avoided "$first_commits" "$window" "$matched" 2> "$err_file")"; then
+            avoided="null"
+            avoided_error="escalations avoided could not be computed: $(head -c 200 "$err_file" | tr '\n' ' ')"
+        fi
+        if ! stale="$(kedb_stale_entries "$first_commits" "$matched" 2> "$err_file")"; then
+            stale="null"
+            stale_error="stale entries could not be computed: $(head -c 200 "$err_file" | tr '\n' ' ')"
+        fi
     fi
+    rm -f "$err_file"
+    [ -z "$kedb_error" ] || echo "kedb-stats: ${kedb_error}" >&2
+    [ -z "$avoided_error" ] || [ "$avoided_error" = "$kedb_error" ] || echo "kedb-stats: ${avoided_error}" >&2
+    [ -z "$stale_error" ] || [ "$stale_error" = "$kedb_error" ] || echo "kedb-stats: ${stale_error}" >&2
 
     # The proposal store slack-sre keeps beside the database. No file: no proposal was ever made.
     local loop='null' open_by_entry='{}' loop_error=""
@@ -359,13 +381,13 @@ kedb_stats() {
     local result
     result="$(jq -n --argjson days "$days" --arg since "$since" --argjson counts "$counts" --argjson predictions "$predictions" \
         --argjson wrong "$wrong" --argjson uncovered "$uncovered" --argjson avoided "$avoided" --argjson stale "$stale" \
-        --argjson loop "$loop" --argjson open_by_entry "$open_by_entry" --arg kedb_error "$kedb_error" --arg loop_error "$loop_error" \
+        --argjson loop "$loop" --argjson open_by_entry "$open_by_entry" --arg kedb_error "$kedb_error" --arg avoided_error "$avoided_error" --arg stale_error "$stale_error" --arg loop_error "$loop_error" \
         --argjson stale_days "$KEDB_STALE_DAYS" --argjson uncovered_min "$KEDB_UNCOVERED_MIN_FIRES" '
         $counts + { window_days: $days, since: $since, predictions: $predictions,
             escalations_avoided: $avoided,
-            wrong: ($wrong | map(. + {open_proposal: ($open_by_entry[.entry_id] // null)}) | sort_by(-.mispredictions, .entry_id)),
+            wrong: ($wrong | map(. + {open_proposal: ($open_by_entry[.entry_id] // null)}) | sort_by(-.mispredictions, .entry_id, .kedb_rev)),
             stale: $stale, stale_days: $stale_days, loop: $loop, uncovered: $uncovered, uncovered_min_fires: $uncovered_min,
-            unavailable: { kedb: (if $kedb_error == "" then null else $kedb_error end), loop: (if $loop_error == "" then null else $loop_error end) } }')" || exit 1
+            unavailable: { kedb: (if $kedb_error == "" then null else $kedb_error end), avoided: (if $avoided_error == "" then null else $avoided_error end), stale: (if $stale_error == "" then null else $stale_error end), loop: (if $loop_error == "" then null else $loop_error end) } }')" || exit 1
 
     if (( json )); then
         printf '%s\n' "$result"
@@ -375,13 +397,21 @@ kedb_stats() {
 }
 
 # kedb_first_commits <kedb dir>: "<epoch>\t<entry id>" per entry still on disk, the time of the
-# commit that added it. git log lists newest first, so the last add of a path is its first.
+# commit that added it. Read oldest first, so a rename hands the age of the old path to the new
+# one, and a deleted path starts again if it is re-added. An empty history prints nothing.
 kedb_first_commits() {
     local dir="$1" log
-    log="$(git -C "$dir" log --diff-filter=A --name-only --format='@%ct' -- entries)" || return 1
-    awk -v dir="$dir" '
+    git -C "$dir" rev-parse --git-dir > /dev/null || return 1
+    if ! git -C "$dir" rev-parse --verify --quiet HEAD > /dev/null; then
+        return 0
+    fi
+    log="$(git -C "$dir" log --reverse -M --name-status --format='@%ct' -- entries)" || return 1
+    awk -F'\t' -v dir="$dir" '
+        function entry(path) { return (path ~ /^entries\/.*\.md$/) ? substr(path, 9, length(path) - 11) : "" }
         /^@/ { epoch = substr($0, 2); next }
-        /^entries\/.*\.md$/ { id = substr($0, 9, length($0) - 11); first[id] = epoch }
+        $1 == "A" { id = entry($2); if (id != "") first[id] = epoch; next }
+        $1 == "D" { id = entry($2); if (id != "") delete first[id]; next }
+        $1 ~ /^R/ { from = entry($2); to = entry($3); if (to != "") { first[to] = (from != "" && from in first) ? first[from] : epoch; if (from != "") delete first[from] } next }
         END { for (id in first) { path = dir "/entries/" id ".md"; if ((getline line < path) >= 0) { close(path); print first[id] "\t" id } } }
     ' <<< "$log"
 }
@@ -401,7 +431,7 @@ kedb_escalations_avoided() {
         first="$(date -u -d "@${first_epoch}" +"$SQL_TS_FORMAT")"
         local mine
         mine="kedb_id = $(sql_text "$id") AND ${matched}"
-        local escalated="COALESCE(SUM(action = 'escalated'), 0)"
+        local escalated="COALESCE(SUM(action IN ${KEDB_ESCALATED}), 0)"
         row="$(sql_run -readonly <<< "SELECT json_object('entry_id', $(sql_text "$id"), 'matched_fires', m, 'actual_escalations', a, 'baseline_fires', b, 'baseline_escalations', e, 'expected', CASE WHEN b > 0 THEN round(1.0 * e / b * m, 2) END, 'avoided', CASE WHEN b > 0 THEN round(1.0 * e / b * m - a, 2) END) FROM (SELECT
             (SELECT COUNT(*) FROM incidents WHERE ${window} AND ${mine} AND created_at >= '${first}') AS m,
             (SELECT ${escalated} FROM incidents WHERE ${window} AND ${mine} AND created_at >= '${first}') AS a,
@@ -422,7 +452,7 @@ kedb_stale_entries() {
     local commits="$1" matched="$2" recent
     recent="$(sql_run -readonly <<< "SELECT json_group_array(DISTINCT kedb_id) FROM incidents WHERE kedb_id IS NOT NULL AND ${matched} AND created_at > strftime('${SQL_TS_FORMAT}', 'now', '-${KEDB_STALE_DAYS} days');")" || return 1
     jq -Rcn --argjson recent "$recent" --argjson cutoff "$(( $(date -u +%s) - KEDB_STALE_DAYS * 86400 ))" '
-        [inputs | split("\t") | select((.[0] | tonumber) <= $cutoff) | .[1] | select(. as $id | $recent | index($id) | not)] | sort' <<< "$commits"
+        [inputs | select(length > 0) | split("\t") | select((.[0] | tonumber) <= $cutoff) | .[1] | select(. as $id | $recent | index($id) | not)] | sort' <<< "$commits"
 }
 
 case "$CMD" in

@@ -46,13 +46,13 @@ function stats(overrides: Partial<KedbStats> = {}): KedbStats {
       skipped: [],
       total: 9,
     },
-    wrong: [{ entry_id: "scaleway-redis/_family", mispredictions: 2, open_proposal: "KB-7" }],
+    wrong: [{ entry_id: "scaleway-redis/_family", kedb_rev: "abc1234", mispredictions: 2, incident_ids: [11, 12], open_proposal: "KB-7" }],
     stale: [],
     stale_days: 30,
     uncovered_min_fires: 3,
     loop: { proposed: 3, applied: 2, rejected: 0, expired: 0, pending: [{ id: "KB-8", entry_id: "x/y", age_days: 2 }], median_hours_to_approval: 3.5 },
     uncovered: [{ alert_name: "Slow DB Queries", location: "data-cluster-biorxiv", fires: 5 }],
-    unavailable: { kedb: null, loop: null },
+    unavailable: { kedb: null, avoided: null, stale: null, loop: null },
     ...overrides,
   };
 }
@@ -100,15 +100,25 @@ test("a regression is shown with its sign, and metrics that could not be compute
   assert.match(text ?? "", /Escalations avoided ≈ -1 \(a\/b -1\)/);
   assert.match(text ?? "", /Stale \(no match in 30 days\): old\/unused/);
 
-  const degraded = buildKedbDigest(stats({ escalations_avoided: null, stale: null, loop: null, unavailable: { kedb: "no KEDB checkout at /x (SRE_KEDB_DIR)", loop: "cannot read kedb-proposals.json: bad" } }), MONDAY_SLOT);
+  const degraded = buildKedbDigest(stats({ escalations_avoided: null, stale: null, loop: null, unavailable: { kedb: "no KEDB checkout at /x (SRE_KEDB_DIR)", avoided: "no KEDB checkout at /x (SRE_KEDB_DIR)", stale: "no KEDB checkout at /x (SRE_KEDB_DIR)", loop: "cannot read kedb-proposals.json: bad" } }), MONDAY_SLOT);
   assert.match(degraded ?? "", /:warning: Escalations avoided and stale entries unavailable: no KEDB checkout at \/x/);
   assert.match(degraded ?? "", /:warning: Loop numbers unavailable: cannot read kedb-proposals\.json: bad/);
+});
+
+test("when only one git metric failed, only that one is said unavailable", () => {
+  const text = buildKedbDigest(
+    stats({ stale: null, unavailable: { kedb: null, avoided: null, stale: "stale entries could not be computed: boom", loop: null } }),
+    MONDAY_SLOT,
+  );
+  assert.match(text ?? "", /Escalations avoided ≈ 9/);
+  assert.match(text ?? "", /:warning: Stale entries unavailable: stale entries could not be computed: boom/);
+  assert.doesNotMatch(text ?? "", /Escalations avoided and stale/);
 });
 
 test("nothing from the database can mention anyone or break the layout", () => {
   const text = buildKedbDigest(
     stats({
-      wrong: [{ entry_id: "<!channel>/x", mispredictions: 2, open_proposal: null }],
+      wrong: [{ entry_id: "<!channel>/x", kedb_rev: null, mispredictions: 2, incident_ids: [], open_proposal: null }],
       uncovered: [{ alert_name: "<@U123> & co", location: "<!here>", fires: 3 }],
     }),
     MONDAY_SLOT,
