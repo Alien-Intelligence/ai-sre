@@ -49,6 +49,7 @@ import { createEscalator, parseEscalateArgs, type EscalateOutcome } from "./esca
 import { dueNag, type NagSettings } from "./escalation-nag.js";
 import { buildEscalationDigest, createDigestClock } from "./escalation-digest.js";
 import { isDailySlotDue, parseHourUtc } from "./daily-slot.js";
+import { createKedbDigest, fetchKedbStats, KEDB_DIGEST_DAYS } from "./kedb-digest.js";
 import { slackPermalink } from "./kedb-approval.js";
 import { createSlackPostClient, createSlackPoster, describePostFailure, SlackPostRejected } from "./slack-poster.js";
 import { withTimeout } from "./with-timeout.js";
@@ -164,6 +165,14 @@ try {
   console.error(`[slack-sre] ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 }
+// The UTC hour of the weekly KEDB digest, Mondays (plan §6). 08:00 UTC by default.
+let KEDB_DIGEST_HOUR_UTC: number;
+try {
+  KEDB_DIGEST_HOUR_UTC = parseHourUtc("KEDB_DIGEST_HOUR_UTC", process.env.KEDB_DIGEST_HOUR_UTC ?? "8");
+} catch (err) {
+  console.error(`[slack-sre] ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
 console.error(
   `[slack-sre] escalations: re-page a waiting thread after ${ESCALATION_STALE_CRITICAL_MS / MINUTE_MS} min (critical) / ` +
     `${ESCALATION_STALE_OTHER_MS / MINUTE_MS} min (warning, info); critical nags every ${ESCALATION_INTERVAL_MS / MINUTE_MS} min ` +
@@ -188,9 +197,8 @@ const OPERATOR_FOLLOWUP_MS = msEnv("OPERATOR_FOLLOWUP_MS", 5 * 60 * 1000, 1);
 
 // Where bookkeeping that only this process knows about is persisted. Relative to the repo
 // root so it lands in the same data/ directory as incidents.db.
-const DATA_DIR =
-  process.env.SRE_DATA_DIR ??
-  join(dirname(dirname(resolve(fileURLToPath(import.meta.url)))), "data");
+const REPO_DIR = dirname(dirname(resolve(fileURLToPath(import.meta.url))));
+const DATA_DIR = process.env.SRE_DATA_DIR ?? join(REPO_DIR, "data");
 
 let OPERATORS: OperatorRoster;
 try {
@@ -1296,6 +1304,7 @@ async function nagSweep(): Promise<void> {
   if (escalationsChanged) persistEscalations();
 
   await postEscalationDigest(now);
+  await kedbDigest.tick(now);
 }
 
 // A digest Slack refused is retried with backoff. One whose outcome is unknown counts as
@@ -1333,6 +1342,26 @@ async function postEscalationDigest(now: number): Promise<void> {
   digestFailures = 0;
   digestClock.markPosted(now);
 }
+
+// The weekly KEDB digest (kedb-digest.ts): the numbers come from `incidents.sh kedb-stats`, run
+// read-only against incidents.db and the sre-kedb checkout, bounded like every external call.
+const KEDB_STATS_TIMEOUT_MS = 60 * 1000;
+const kedbDigest = createKedbDigest({
+  clock: createDigestClock(join(DATA_DIR, "slack-kedb-digest.json"), "kedb-digest"),
+  hourUtc: KEDB_DIGEST_HOUR_UTC,
+  fetchStats: () =>
+    fetchKedbStats({
+      scriptPath: join(REPO_DIR, "scripts", "incidents.sh"),
+      dbPath: join(DATA_DIR, "incidents.db"),
+      kedbDir: KEDB_DIR,
+      days: KEDB_DIGEST_DAYS,
+      timeoutMs: KEDB_STATS_TIMEOUT_MS,
+    }),
+  post: async (text) => {
+    await slackPoster.post({ channel: SRE_SLACK_CHANNEL, text });
+  },
+  log: (line) => console.error(line),
+});
 
 // Runbook proposals: 24 h reminder, 7 day expiry, and applying an approval that a restart
 // interrupted. Its own guard: a sweep can include a fetch, a lint and a push.

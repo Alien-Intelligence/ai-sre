@@ -69,19 +69,19 @@ export interface DigestClock {
  * The digest's clock, persisted at `path`. Unreadable or malformed, it says so and counts as
  * never posted: one extra digest is better than a channel that will not start.
  */
-export function createDigestClock(path: string): DigestClock {
+export function createDigestClock(path: string, label = "escalation-digest"): DigestClock {
   let last = 0;
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
     if (typeof parsed === "object" && parsed !== null && "lastPostedAt" in parsed && typeof parsed.lastPostedAt === "number") {
       last = parsed.lastPostedAt;
     } else {
-      console.error(`[escalation-digest] ${path} has no numeric lastPostedAt; treating the digest as never posted`);
+      console.error(`[${label}] ${path} has no numeric lastPostedAt; treating the digest as never posted`);
     }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
       console.error(
-        `[escalation-digest] could not read ${path}; treating the digest as never posted:`,
+        `[${label}] could not read ${path}; treating the digest as never posted:`,
         err instanceof Error ? err.message : String(err)
       );
     }
@@ -98,7 +98,7 @@ export function createDigestClock(path: string): DigestClock {
         renameSync(temp, path);
       } catch (err) {
         // In memory it is still marked, so this process will not repeat it; a restart might.
-        console.error(`[escalation-digest] failed to persist ${path}:`, err instanceof Error ? err.message : String(err));
+        console.error(`[${label}] failed to persist ${path}:`, err instanceof Error ? err.message : String(err));
         try {
           unlinkSync(temp);
         } catch {

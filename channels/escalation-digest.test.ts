@@ -112,3 +112,17 @@ test("the digest clock survives a restart, and a missing or corrupt file counts 
   writeFileSync(path, '{"lastPostedAt":"yesterday"}', "utf8");
   assert.equal(createDigestClock(path).lastPostedAt(), 0);
 });
+
+test("a digest clock names its digest in what it logs, so two clocks can be told apart", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sre-digest-"));
+  const path = join(dir, "slack-kedb-digest.json");
+  writeFileSync(path, "{ not json", "utf8");
+  const logged = t.mock.method(console, "error", () => undefined);
+
+  createDigestClock(path, "kedb-digest").lastPostedAt();
+  createDigestClock(path).lastPostedAt();
+
+  const lines = logged.mock.calls.map((call) => String(call.arguments[0]));
+  assert.match(lines[0] ?? "", /^\[kedb-digest\] /);
+  assert.match(lines[1] ?? "", /^\[escalation-digest\] /);
+});
