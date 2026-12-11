@@ -127,9 +127,9 @@ Add the public key as a **read-only deploy key** to these GitLab projects
 Then clone:
 
 ```bash
-# SRE agent
-git clone git@gitlab.com:alias3/datastreaming/tooling/claude-sre.git ~/sre-agent
-cd ~/sre-agent && npm install
+# SRE agent: not a git checkout. Copy the tree of the release commit (see "Deploying a release"):
+# on the operator machine, `git archive <release commit> | ssh sre-agent@<vm> 'mkdir -p ~/sre-agent && tar -x -C ~/sre-agent'`
+cd ~/sre-agent && npm ci --omit=dev
 
 # All DataStreaming repos (read-only, for git log/blame during investigations)
 mkdir -p ~/repos
@@ -252,8 +252,9 @@ cd ~/sre-agent && ./scripts/incidents.sh kedb-stats --days 7          # text
 It opens the database read-only and never creates or migrates it (a database without the KEDB columns
 is refused with the way out: run `incidents.sh briefing` once). The **match rate** is
 `kedb_match = 'exact'` over the window's firing alerts; an incident logged without `--kedb-match`
-counts as an alert, not as a match, and is reported as `unreported`: if that number is large the
-sub-agents are not copying the KEDB flags (CLAUDE.md, "Sub-agents: after investigating, log the result"), and the rate is understated.
+counts as an alert, not as a match, and is reported as `unreported`. `incidents.sh log` now refuses such a row
+(it fills the flags from the channel's triage record, CLAUDE.md "Sub-agents: after investigating, log the result"),
+so only rows from before that are `unreported`; a lookup that could not run is `lookup_unavailable`.
 Escalations avoided and stale entries also read the history of the sre-kedb checkout
 (`SRE_KEDB_DIR`); without it they are reported unavailable and the rest is still computed. The
 loop numbers read `data/kedb-proposals.json`; unreadable, they are reported unavailable.
@@ -713,7 +714,7 @@ consecutive minutes. The rules, all in `scripts/session-watchdog.sh`:
 - A corrupt restart history refuses every restart (and fails the unit) until it is fixed.
 
 The units run as `sre-agent`, with state in `/var/lib/sre-agent-watchdog` (created by systemd,
-`0750 sre-agent:sre-agent`). They run the script from the checkout, so `git pull` updates it.
+`0750 sre-agent:sre-agent`). They run the script from `~/sre-agent`, so a release deploy ("Deploying a release") updates it.
 
 ```bash
 cd ~/sre-agent
@@ -731,7 +732,7 @@ sudo systemctl start sre-agent-session-watchdog.service
 journalctl -u sre-agent-session-watchdog -n 5 --no-pager
 ```
 
-The unit expects the checkout at `/home/sre-agent/sre-agent` and the SigNoz channel on
+The unit expects the app directory at `/home/sre-agent/sre-agent` and the SigNoz channel on
 `127.0.0.1:8788`. If `SIGNOZ_WEBHOOK_PORT` is changed in `.env`, change `SRE_WATCHDOG_URL` in
 the unit with `sudo systemctl edit sre-agent-session-watchdog.service`.
 
