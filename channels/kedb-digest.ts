@@ -10,6 +10,7 @@
 // KEDB_DIGEST_MAX_STATS_FAILURES attempts, in a short message to the channel: a digest that
 // silently stops arriving is the failure this exists to prevent.
 
+import { join } from "node:path";
 import { z } from "zod";
 import { isWeeklySlotDue } from "./daily-slot.js";
 import type { DigestClock } from "./escalation-digest.js";
@@ -110,6 +111,21 @@ export function parseKedbStats(raw: string): KedbStats {
     throw new Error(`kedb-stats output does not match the expected shape: ${issues}`);
   }
   return parsed.data;
+}
+
+export interface KedbDigestPaths {
+  scriptPath: string;
+  dbPath: string;
+  clockPath: string;
+}
+
+/** Where the digest reads and writes: this repo's script, and the data directory's database and clock. */
+export function kedbDigestPaths(repoDir: string, dataDir: string): KedbDigestPaths {
+  return {
+    scriptPath: join(repoDir, "scripts", "incidents.sh"),
+    dbPath: join(dataDir, "incidents.db"),
+    clockPath: join(dataDir, "slack-kedb-digest.json"),
+  };
 }
 
 export interface FetchKedbStatsOptions {
@@ -237,17 +253,20 @@ export interface KedbDigest {
 }
 
 export function createKedbDigest(deps: KedbDigestDeps): KedbDigest {
-  let failures = 0;
+  // The count is persisted with the clock: a process that restarts between attempts (the nightly
+  // restart, a crash loop) must not start counting again and never reach the notice.
+  let failures = deps.clock.failures();
   let nextAttemptAt = 0;
 
   const backoff = (now: number): void => {
     failures++;
+    deps.clock.setFailures(failures);
     nextAttemptAt = now + Math.min(RETRY_MIN_MS * 2 ** (failures - 1), RETRY_MAX_MS);
   };
   const close = (now: number): void => {
     failures = 0;
     nextAttemptAt = 0;
-    deps.clock.markPosted(now);
+    deps.clock.markPosted(now); // also resets the persisted count
   };
 
   return {

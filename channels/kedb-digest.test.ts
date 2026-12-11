@@ -11,15 +11,17 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { isWeeklySlotDue } from "./daily-slot.js";
-import type { DigestClock } from "./escalation-digest.js";
+import { createDigestClock, type DigestClock } from "./escalation-digest.js";
 import {
   buildKedbDigest,
   createKedbDigest,
   fetchKedbStats,
   KEDB_DIGEST_MAX_STATS_FAILURES,
+  kedbDigestPaths,
   parseKedbStats,
   type KedbStats,
 } from "./kedb-digest.js";
+import { startGuardedInterval } from "./guarded-interval.js";
 import { SlackPostRejected } from "./slack-poster.js";
 
 const HOUR = 60 * 60 * 1000;
@@ -156,13 +158,19 @@ test("the weekly slot is Monday 08:00 UTC and is due once, however late it is pi
 
 function fakeClock(initial = 0): DigestClock & { marks: number[] } {
   let last = initial;
+  let failed = 0;
   const marks: number[] = [];
   return {
     marks,
     lastPostedAt: () => last,
     markPosted(at) {
       last = at;
+      failed = 0;
       marks.push(at);
+    },
+    failures: () => failed,
+    setFailures(count) {
+      failed = count;
     },
   };
 }
@@ -239,6 +247,30 @@ test("after repeated stats failures it posts a short failure notice instead of s
   assert.equal(posts.length, 1);
   assert.match(posts[0] ?? "", /KEDB weekly digest could not be computed.*no such table: incidents/);
   assert.equal(clock.marks.length, 1, "this week's slot is closed, next Monday tries again");
+});
+
+test("the failure count survives a restart: failures on either side of it add up to the notice", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sre-kedb-digest-"));
+  const path = join(dir, "slack-kedb-digest.json");
+  const posts: string[] = [];
+  const build = () =>
+    createKedbDigest({
+      clock: createDigestClock(path, "kedb-digest"),
+      hourUtc: 8,
+      fetchStats: async () => {
+        throw new Error("sqlite3 exited 1");
+      },
+      post: async (text) => {
+        posts.push(text);
+      },
+      log: () => undefined,
+    });
+
+  assert.equal(await build().tick(MONDAY_SLOT), "stats-failed");
+  assert.equal(await build().tick(MONDAY_SLOT + 2 * HOUR), "stats-failed", "restarted: the second failure, not the first");
+  assert.equal(await build().tick(MONDAY_SLOT + 4 * HOUR), "gave-up");
+  assert.equal(posts.length, 1);
+  assert.equal(createDigestClock(path, "kedb-digest").failures(), 0, "the slot is closed and the count reset");
 });
 
 test("a post Slack refused is retried; one whose outcome is unknown counts as posted", async () => {
@@ -323,4 +355,53 @@ test("fetchKedbStats against the real script and an empty database reports an em
   const result = await fetchKedbStats({ scriptPath: resolve("scripts/incidents.sh"), dbPath: db, kedbDir: "/k", days: 7, timeoutMs: 10_000 });
   assert.equal(result.alerts, 0);
   assert.equal(result.match_rate, null);
+});
+
+// -- wiring --
+
+test("the digest reads incidents.db and writes its clock under the data directory, and runs the script of this repo", () => {
+  assert.deepEqual(kedbDigestPaths("/opt/sre-agent", "/var/lib/sre"), {
+    scriptPath: "/opt/sre-agent/scripts/incidents.sh",
+    dbPath: "/var/lib/sre/incidents.db",
+    clockPath: "/var/lib/sre/slack-kedb-digest.json",
+  });
+});
+
+test("a guarded interval never overlaps its own runs, logs a failure and keeps going", async () => {
+  let running = 0;
+  let peak = 0;
+  let runs = 0;
+  const errors: string[] = [];
+  const timer = startGuardedInterval(
+    async () => {
+      runs++;
+      running++;
+      peak = Math.max(peak, running);
+      await new Promise((r) => setTimeout(r, 60));
+      running--;
+      if (runs === 1) throw new Error("first run fails");
+    },
+    10,
+    (err) => errors.push(err instanceof Error ? err.message : String(err)),
+  );
+  await new Promise((r) => setTimeout(r, 300));
+  timer.stop();
+  assert.equal(peak, 1);
+  assert.ok(runs >= 2, `ran ${runs} times`);
+  assert.deepEqual(errors, ["first run fails"]);
+});
+
+test("a slow digest run on its own timer does not delay the nag timer beside it", async () => {
+  const nagGaps: number[] = [];
+  let lastNag = Date.now();
+  const nag = setInterval(() => {
+    nagGaps.push(Date.now() - lastNag);
+    lastNag = Date.now();
+  }, 20);
+  const digestTimer = startGuardedInterval(() => new Promise<void>((r) => setTimeout(r, 400)), 10, () => undefined);
+  await new Promise((r) => setTimeout(r, 450));
+  digestTimer.stop();
+  clearInterval(nag);
+  assert.ok(nagGaps.length >= 15, `${nagGaps.length} nags in 450 ms`);
+  assert.ok(Math.max(...nagGaps) < 150, `longest gap between nags ${Math.max(...nagGaps)} ms`);
 });

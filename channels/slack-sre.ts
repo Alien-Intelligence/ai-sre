@@ -49,7 +49,8 @@ import { createEscalator, parseEscalateArgs, type EscalateOutcome } from "./esca
 import { dueNag, type NagSettings } from "./escalation-nag.js";
 import { buildEscalationDigest, createDigestClock } from "./escalation-digest.js";
 import { isDailySlotDue, parseHourUtc } from "./daily-slot.js";
-import { createKedbDigest, fetchKedbStats, KEDB_DIGEST_DAYS } from "./kedb-digest.js";
+import { createKedbDigest, fetchKedbStats, KEDB_DIGEST_DAYS, kedbDigestPaths } from "./kedb-digest.js";
+import { startGuardedInterval } from "./guarded-interval.js";
 import { slackPermalink } from "./kedb-approval.js";
 import { createSlackPostClient, createSlackPoster, describePostFailure, SlackPostRejected } from "./slack-poster.js";
 import { withTimeout } from "./with-timeout.js";
@@ -1304,7 +1305,6 @@ async function nagSweep(): Promise<void> {
   if (escalationsChanged) persistEscalations();
 
   await postEscalationDigest(now);
-  await kedbDigest.tick(now);
 }
 
 // A digest Slack refused is retried with backoff. One whose outcome is unknown counts as
@@ -1346,13 +1346,14 @@ async function postEscalationDigest(now: number): Promise<void> {
 // The weekly KEDB digest (kedb-digest.ts): the numbers come from `incidents.sh kedb-stats`, run
 // read-only against incidents.db and the sre-kedb checkout, bounded like every external call.
 const KEDB_STATS_TIMEOUT_MS = 60 * 1000;
+const KEDB_DIGEST_PATHS = kedbDigestPaths(REPO_DIR, DATA_DIR);
 const kedbDigest = createKedbDigest({
-  clock: createDigestClock(join(DATA_DIR, "slack-kedb-digest.json"), "kedb-digest"),
+  clock: createDigestClock(KEDB_DIGEST_PATHS.clockPath, "kedb-digest"),
   hourUtc: KEDB_DIGEST_HOUR_UTC,
   fetchStats: () =>
     fetchKedbStats({
-      scriptPath: join(REPO_DIR, "scripts", "incidents.sh"),
-      dbPath: join(DATA_DIR, "incidents.db"),
+      scriptPath: KEDB_DIGEST_PATHS.scriptPath,
+      dbPath: KEDB_DIGEST_PATHS.dbPath,
       kedbDir: KEDB_DIR,
       days: KEDB_DIGEST_DAYS,
       timeoutMs: KEDB_STATS_TIMEOUT_MS,
@@ -1381,6 +1382,14 @@ if (kedbLoop !== undefined) {
       });
   }, KEDB_SWEEP_INTERVAL_MS);
 }
+
+// The weekly KEDB digest runs on its own timer, never inside nagSweep: its stats run is bounded
+// at KEDB_STATS_TIMEOUT_MS, and a critical nag must not wait that long behind it.
+startGuardedInterval(
+  () => kedbDigest.tick(Date.now()),
+  60_000,
+  (err) => console.error(`[slack-sre] KEDB digest tick failed: ${err instanceof Error ? err.message : String(err)}`)
+);
 
 setInterval(() => {
   if (sweeping) return;
