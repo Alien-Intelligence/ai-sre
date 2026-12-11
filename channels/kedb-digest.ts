@@ -130,6 +130,7 @@ export async function fetchKedbStats(options: FetchKedbStatsOptions): Promise<Ke
     cwd: "/",
     timeoutMs,
     env: { ...process.env, INCIDENTS_DB: dbPath, SRE_KEDB_DIR: kedbDir },
+    killProcessGroup: true,
   });
   if (result.code !== 0) {
     const reason = result.stderr.trim().slice(0, 300);

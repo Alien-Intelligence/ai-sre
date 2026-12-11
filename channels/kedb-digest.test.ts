@@ -297,6 +297,24 @@ test("fetchKedbStats is bounded: a hung script is killed and reported", async ()
   assert.ok(Date.now() - started < 5_000);
 });
 
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test("a timed-out stats run takes its children with it: no sqlite3 or git left behind", async () => {
+  const script = stubScript(`sleep 30 &\necho $! > "$(dirname "$0")/child.pid"\nwait`);
+  await assert.rejects(fetchKedbStats({ scriptPath: script, dbPath: "/x", kedbDir: "/k", days: 7, timeoutMs: 500 }), /timed out/);
+  const pid = Number(readFileSync(join(script, "..", "child.pid"), "utf8"));
+  assert.ok(Number.isInteger(pid) && pid > 1);
+  for (let i = 0; i < 20 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(alive(pid), false, "the child of the killed script is still running");
+});
+
 test("fetchKedbStats against the real script and an empty database reports an empty window", async () => {
   const dir = mkdtempSync(join(tmpdir(), "sre-kedb-digest-"));
   const db = join(dir, "incidents.db");
