@@ -425,6 +425,18 @@ export function kedbMeta(match: KedbMatch): Record<string, string> {
   return meta;
 }
 
+/**
+ * What incidents.sh reads back for an alert's incident row: the KEDB columns, as the match
+ * left them. A lookup that could not run is its own value, "unavailable": the incident then
+ * says so, and is neither a "none" (no entry applies) nor an unreported row.
+ */
+export function kedbTriageFields(match: KedbMatch): Record<string, string> {
+  if (match.kind === "unavailable") return { kedb_match: "unavailable" };
+  const fields = kedbMeta(match);
+  delete fields.kedb_hint;
+  return fields;
+}
+
 function bytes(text: string): number {
   return Buffer.byteLength(text, "utf8");
 }

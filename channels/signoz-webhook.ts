@@ -30,7 +30,8 @@
 //
 // Every pushed alert is matched against the KEDB (kedb-index.ts) and goes out as its payload,
 // labelled untrusted, followed by the matched entry, labelled trusted (alert-format.ts). Its raw
-// payload is kept for 7 days (alert-payload-store.ts).
+// payload is kept for 7 days (alert-payload-store.ts), and so is the match itself, per
+// fingerprint, for incidents.sh to fill the KEDB columns of the incident row (kedb-triage-record.ts).
 //
 // Works with both Bun and Node.js (via tsx).
 
@@ -51,6 +52,7 @@ import { createSlackPostClient, createSlackPoster, type SlackPoster } from "./sl
 import { createAlertPayloadStore } from "./alert-payload-store.js";
 import { requireLoopbackHost } from "./bind-address.js";
 import { createKedbLookup, DEFAULT_KEDB_DIR } from "./kedb-index.js";
+import { createKedbTriageRecorder } from "./kedb-triage-record.js";
 import type { TicketOutcome } from "./alert-ticket.js";
 import { createAlertTicketStore } from "./alert-ticket-store.js";
 import { createAlertTicketer, DEFAULT_SENTINEL_DIR, readTicketKinds } from "./alert-ticket.js";
@@ -149,6 +151,7 @@ const readWatchdogRestarts = createWatchdogRestartsReader({ path: WATCHDOG_LAST_
 const readSessionCause = createSessionCauseReader({ path: SESSION_CAUSE_PATH });
 const kedb = createKedbLookup({ dir: KEDB_DIR, timeoutMs: KEDB_LOOKUP_TIMEOUT_MS });
 const alertPayloads = createAlertPayloadStore({ dir: join(DATA_DIR, "alert-payloads") });
+const kedbTriage = createKedbTriageRecorder({ dir: join(DATA_DIR, "alert-payloads") });
 
 // -- MCP Channel Server -------------------------------------------------------
 
@@ -265,12 +268,16 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 await mcp.connect(new StdioServerTransport());
 
 // One session message for the alerts of one notification. Never fails on its own account:
-// retain() and lookup() never reject, and retain() is not awaited.
+// retain(), lookup() and record() never reject, and retain() is not awaited.
 async function pushToSession(alerts: AlertmanagerAlert[], groupStatus: AlertmanagerPayload["status"], ticket?: TicketOutcome): Promise<void> {
   const items = await Promise.all(
     alerts.map(async (alert) => {
       void alertPayloads.retain(alert, groupStatus);
-      return { alert, kedb: await kedb.lookup(alert) };
+      const match = await kedb.lookup(alert);
+      // Awaited: the push tells the session to log this alert, so the record incidents.sh
+      // reads must exist by then. record() never rejects and is bounded.
+      await kedbTriage.record(alert.fingerprint, match);
+      return { alert, kedb: match };
     })
   );
   const event = composeGroupEvent(items, groupStatus, ticket);
