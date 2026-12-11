@@ -26,7 +26,10 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { requireLoopbackHost } from "./bind-address.js";
+import { dataDirFromEnv } from "./data-dir.js";
 import { parseHourUtc } from "./daily-slot.js";
+import { createKedbLookup, DEFAULT_KEDB_DIR } from "./kedb-index.js";
+import { createKedbTriageRecorder } from "./kedb-triage-record.js";
 import { createJiraClient, readJiraConfig } from "./jira-client.js";
 import { operatorMentions, parseOperators } from "./operators.js";
 import { readBodyWithLimit, RequestBodyTooLarge } from "./request-body.js";
@@ -39,6 +42,7 @@ import {
   type VulnerabilityReport,
 } from "./trivy-payload.js";
 import { buildDigest } from "./trivy-digest.js";
+import { pushSecretToSession } from "./trivy-secret-push.js";
 import {
   actionableSecrets,
   createTrivyStore,
@@ -76,7 +80,7 @@ const JIRA = readJiraConfig(process.env);
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 
 // Same data/ directory as slack-sre.ts and incidents.db
-const DATA_DIR = process.env.SRE_DATA_DIR ?? join(dirname(dirname(resolve(fileURLToPath(import.meta.url)))), "data");
+const DATA_DIR = dataDirFromEnv(process.env, join(dirname(dirname(resolve(fileURLToPath(import.meta.url)))), "data"));
 // The daily digest goes out at this UTC hour (07:00 UTC is 08:00 or 09:00 in Paris)
 const DIGEST_HOUR_UTC = parseHourUtc("TRIVY_DIGEST_HOUR_UTC", process.env.TRIVY_DIGEST_HOUR_UTC ?? "7");
 const DIGEST_CHECK_INTERVAL_MS = 60 * 1000;
@@ -96,6 +100,10 @@ const DIGEST_RETRY_MAX_MS = 60 * 60 * 1000;
 const SECRET_RETRY_MIN_MS = 30 * 1000;
 const SECRET_RETRY_MAX_MS = 15 * 60 * 1000;
 const SECRET_RETRY_CHECK_MS = 15 * 1000;
+
+// Same KEDB checkout and the same records directory as signoz-webhook, which incidents.sh reads
+const kedb = createKedbLookup({ dir: process.env.SRE_KEDB_DIR ?? DEFAULT_KEDB_DIR, timeoutMs: 2 * 1000 });
+const kedbTriage = createKedbTriageRecorder({ dir: join(DATA_DIR, "alert-payloads") });
 
 const store = createTrivyStore({ path: join(DATA_DIR, "trivy-findings.json") });
 const state = store.load();
@@ -274,31 +282,18 @@ async function escalateSecret(fingerprint: string): Promise<"escalated" | "retry
 }
 
 async function notifyAgentOfSecret(escalation: SecretEscalation, reportName: string, threadTs: string): Promise<void> {
-  const { image, workload, namespace, secrets } = escalation;
-  const criticalCount = secrets.filter((s) => s.severity === "CRITICAL").length;
-  const highCount = secrets.filter((s) => s.severity === "HIGH").length;
+  const { image } = escalation;
 
   try {
     await withTimeout(
-      mcp.notification({
-        method: "notifications/claude/channel",
-        params: {
-          content: [
-            `Exposed secret(s) in ${image} (${workload}, ${namespace}), already posted and paged once in thread ${threadTs}.`,
-            ...secrets.slice(0, 10).map((s) => `- [${s.severity}] ${s.ruleID} (${s.category}): ${s.title} in ${s.target}`),
-          ].join("\n"),
-          meta: {
-            kind: "secret",
-            severity: criticalCount > 0 ? "critical" : highCount > 0 ? "high" : "medium",
-            namespace,
-            image,
-            workload,
-            secret_count: String(secrets.length),
-            fingerprint: `trivy-secret-${reportName}`,
-            thread_ts: threadTs,
-            channel: SRE_SLACK_CHANNEL,
-          },
-        },
+      pushSecretToSession({
+        escalation,
+        reportName,
+        threadTs,
+        channel: SRE_SLACK_CHANNEL,
+        lookup: kedb,
+        recorder: kedbTriage,
+        notify: (params) => mcp.notification({ method: "notifications/claude/channel", params }),
       }),
       AGENT_NOTIFY_TIMEOUT_MS,
       "agent notification"
