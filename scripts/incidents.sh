@@ -18,7 +18,8 @@
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # INCIDENTS_DB exists so the tests can point at a scratch database; production uses the default
-DB="${INCIDENTS_DB:-$SCRIPT_DIR/../data/incidents.db}"
+# The channel keeps its state in SRE_DATA_DIR (channels/data-dir.ts); the default database is there too.
+DB="${INCIDENTS_DB:-${SRE_DATA_DIR:-$SCRIPT_DIR/../data}/incidents.db}"
 # The runbook proposal store slack-sre keeps beside the database (channels/proposal-store.ts)
 KEDB_PROPOSALS="$(dirname "$DB")/kedb-proposals.json"
 # The escalations slack-sre keeps beside the database (channels/escalation-store.ts): what was
@@ -76,7 +77,11 @@ more_classes() {
 # (sre-kedb schema), lowest first; CORROBORATION_RESULTS are what a sub-agent reports per check.
 readonly VERDICTS="real noise false_positive known_issue flapping"
 # "unavailable": the channel could not consult the KEDB at triage (no checkout, timeout).
-readonly KEDB_MATCHES="exact family none unavailable"
+# "not_alert": an incident with no alert behind it (a manual report, a Slack request): there was
+# no triage, so it is not an alert for kedb-stats and was never "unavailable" or "unreported".
+readonly KEDB_MATCHES="exact family none unavailable not_alert"
+# What the channel itself records: every kind of triage result.
+readonly KEDB_RECORD_MATCHES="exact family none unavailable"
 readonly ACTION_LADDER="ignore log fyi ticket escalate page"
 readonly CORROBORATION_RESULTS="pass fail not-run"
 readonly KEDB_ID_RE='^[a-z0-9][a-z0-9-]*/(_family|[a-z0-9][a-z0-9-]*)$'
@@ -108,40 +113,92 @@ sql_text_or_null() {
     if [ -z "$1" ]; then printf 'NULL'; else sql_text "$1"; fi
 }
 
-# The KEDB result the channel recorded when it triaged the alert with this fingerprint
-# (channels/kedb-triage-record.ts), beside the retained payloads. The directory name is the
-# channel's fingerprintDir: the fingerprint itself when a plain token, else a hash.
+# Where the channel keeps its KEDB record of the alert with this fingerprint
+# (channels/kedb-triage-record.ts): <data dir>/alert-payloads/<fingerprintDir>/kedb.json, the
+# data dir being SRE_DATA_DIR for the channel and the database's directory here. When both
+# are set and name different directories the record cannot be trusted to be the channel's, so
+# that is an error. The directory name is the channel's fingerprintDir: the fingerprint itself
+# when a plain token, else a hash.
 kedb_triage_record_path() {
-    local fp="$1" dir
+    local fp="$1" dir data_dir
+    data_dir="$(dirname "$DB")"
+    if [ -n "${SRE_DATA_DIR:-}" ] && [ "$(realpath -m "$data_dir")" != "$(realpath -m "$SRE_DATA_DIR")" ]; then
+        echo "Refused: the database is in $data_dir but SRE_DATA_DIR is $SRE_DATA_DIR, where the channel writes its KEDB records; unset INCIDENTS_DB or point it into SRE_DATA_DIR" >&2
+        return 1
+    fi
     if [[ "$fp" =~ ^[A-Za-z0-9_-]{1,128}$ ]]; then
         dir="$fp"
     else
         dir="h-$(printf '%s' "$fp" | sha256sum | cut -c1-32)"
     fi
-    printf '%s/alert-payloads/%s/kedb.json' "$(dirname "$DB")" "$dir"
+    printf '%s/alert-payloads/%s/kedb.json' "$data_dir" "$dir"
 }
 
 # Fills the KEDB_* variables from the channel's record for $FP, and refuses (non-zero) when
-# there is none or it cannot be read: an incident row never goes in without its KEDB fields.
+# there is none or it is not a valid record: an incident row never goes in without its KEDB
+# fields. Called only when the caller passed no KEDB flag at all: the two sources are never mixed.
 fill_kedb_from_channel_record() {
-    local how="pass them from the alert's channel meta: --kedb-match exact|family|none (with --kedb-id, --kedb-rev, --kedb-predicted-verdict and --kedb-predicted-action when the meta has them), or --kedb-match unavailable when the meta has no kedb_match"
-    local record values fields
+    local how="pass them from the alert's channel meta: --kedb-match exact|family|none (with --kedb-id, --kedb-rev, --kedb-predicted-verdict and --kedb-predicted-action when the meta has them), or --kedb-match unavailable when the meta says so; an incident with no alert behind it (a manual report) takes --kedb-match not_alert"
+    local record kind values problem fields
     if [ -z "$FP" ]; then
         echo "Refused: no KEDB fields. Without --fingerprint the channel's KEDB record cannot be found; pass --fingerprint (the alert's), or $how" >&2
         return 1
     fi
-    record="$(kedb_triage_record_path "$FP")"
+    record="$(kedb_triage_record_path "$FP")" || return 1
     if [ ! -f "$record" ]; then
         echo "Refused: no KEDB fields. The channel has no KEDB record for fingerprint '$FP' (never triaged here, or older than 7 days); $how" >&2
         return 1
     fi
-    if ! values="$(jq -er '.kedb_match, (.kedb_id // ""), (.kedb_rev // ""), (.kedb_predicted_verdict // ""), (.kedb_predicted_action // ""), "end"' "$record" 2> /dev/null)"; then
-        echo "Refused: no KEDB fields. The channel's KEDB record $record is unreadable; $how" >&2
+    kind="$(jq -r type "$record" 2> /dev/null)"
+    if [ -z "$kind" ]; then
+        echo "Refused: the channel's KEDB record $record is empty or not valid JSON (unreadable); $how" >&2
+        return 1
+    fi
+    if [ "$kind" != "object" ]; then
+        echo "Refused: the channel's KEDB record $record is a JSON $kind, expected an object; $how" >&2
+        return 1
+    fi
+    if ! values="$(jq -er 'if (.kedb_match | type) != "string" then error("kedb_match is missing, null or not a string")
+        elif ([.kedb_id, .kedb_rev, .kedb_predicted_verdict, .kedb_predicted_action] | all(. == null or type == "string") | not) then error("a KEDB field is not a string")
+        else .kedb_match, (.kedb_id // ""), (.kedb_rev // ""), (.kedb_predicted_verdict // ""), (.kedb_predicted_action // ""), "end" end' "$record" 2>&1)"; then
+        echo "Refused: the channel's KEDB record $record is invalid: ${values#jq: error*: }; $how" >&2
         return 1
     fi
     # The closing "end" line keeps $(...) from trimming the empty fields before it.
     mapfile -t fields <<< "$values"
+    if ! [[ " $KEDB_RECORD_MATCHES " == *" ${fields[0]} "* ]]; then
+        echo "Refused: the channel's KEDB record $record is invalid: kedb_match '${fields[0]}' is not one of: $KEDB_RECORD_MATCHES; $how" >&2
+        return 1
+    fi
     KEDB_MATCH="${fields[0]}" KEDB_ID="${fields[1]}" KEDB_REV="${fields[2]}" KEDB_PRED_VERDICT="${fields[3]}" KEDB_PRED_ACTION="${fields[4]}"
+    problem="$(kedb_flag_problems 2>&1)" || {
+        echo "Refused: the channel's KEDB record $record is invalid: ${problem//--kedb-/kedb_}; $how" >&2
+        return 1
+    }
+}
+
+# The first thing wrong with the KEDB_* variables, on stderr and non-zero, or nothing. Empty
+# optional values are fine; an exact or family match names its entry.
+kedb_flag_problems() {
+    (
+        [ -z "$KEDB_MATCH" ] || one_of --kedb-match "$KEDB_MATCH" "$KEDB_MATCHES" > /dev/null
+        [ -z "$KEDB_ID" ] || matching --kedb-id "$KEDB_ID" "$KEDB_ID_RE" > /dev/null
+        [ -z "$KEDB_REV" ] || matching --kedb-rev "$KEDB_REV" "$KEDB_REV_RE" > /dev/null
+        [ -z "$KEDB_PRED_VERDICT" ] || one_of --kedb-predicted-verdict "$KEDB_PRED_VERDICT" "$VERDICTS" > /dev/null
+        [ -z "$KEDB_PRED_ACTION" ] || one_of --kedb-predicted-action "$KEDB_PRED_ACTION" "$ACTION_LADDER" > /dev/null
+        if [ "$KEDB_MATCH" = "not_alert" ] && { [ -n "$KEDB_ID" ] || [ -n "$KEDB_REV" ] || [ -n "$KEDB_PRED_VERDICT" ] || [ -n "$KEDB_PRED_ACTION" ]; }; then
+            echo "--kedb-match not_alert takes no other --kedb-* flag" >&2
+            exit 1
+        fi
+        if [ -n "$KEDB_ID" ] && [ "$KEDB_MATCH" != "exact" ] && [ "$KEDB_MATCH" != "family" ]; then
+            echo "--kedb-id needs --kedb-match exact or family" >&2
+            exit 1
+        fi
+        if { [ "$KEDB_MATCH" = "exact" ] || [ "$KEDB_MATCH" = "family" ]; } && [ -z "$KEDB_ID" ]; then
+            echo "--kedb-match $KEDB_MATCH needs --kedb-id" >&2
+            exit 1
+        fi
+    )
 }
 
 # Run SQL read from stdin against the database. The statement never travels as a
@@ -345,7 +402,8 @@ kedb_stats() {
     fi
 
     local since_sql="strftime('${SQL_TS_FORMAT}', 'now', '-${days} days')"
-    local window="status = 'firing' AND created_at > ${since_sql}"
+    # not_alert rows (a manual incident, no alert behind it) are not alerts: out of the denominator.
+    local window="status = 'firing' AND created_at > ${since_sql} AND kedb_match IS NOT 'not_alert'"
     local matched="kedb_match IN ('exact','family')"
     local since counts predictions wrong uncovered
     since="$(sql_run -readonly <<< "SELECT ${since_sql};")" || exit 1
@@ -499,7 +557,7 @@ case "$CMD" in
         # Parse named arguments
         ALERT="" SEVERITY="" STATUS="" CLUSTER="" NAMESPACE="" SERVICE=""
         VERDICT="" ACTION="" CAUSE="" RESOLUTION="" RELATED_MR="" NOTES="" DURATION="" FP=""
-        KEDB_ID="" KEDB_REV="" KEDB_MATCH="" KEDB_PRED_VERDICT="" KEDB_PRED_ACTION="" CORROBORATION="" ESCALATION_OF=""
+        KEDB_ID="" KEDB_REV="" KEDB_MATCH="" KEDB_PRED_VERDICT="" KEDB_PRED_ACTION="" CORROBORATION="" ESCALATION_OF="" KEDB_GIVEN=0
         while [[ $# -gt 0 ]]; do
             case "$1" in
                 --alert) ALERT="$2"; shift 2;;
@@ -516,11 +574,11 @@ case "$CMD" in
                 --related-mr) RELATED_MR="$2"; shift 2;;
                 --notes) NOTES="$2"; shift 2;;
                 --duration) DURATION="$2"; shift 2;;
-                --kedb-id) KEDB_ID="$2"; shift 2;;
-                --kedb-rev) KEDB_REV="$2"; shift 2;;
-                --kedb-match) KEDB_MATCH="$2"; shift 2;;
-                --kedb-predicted-verdict) KEDB_PRED_VERDICT="$2"; shift 2;;
-                --kedb-predicted-action) KEDB_PRED_ACTION="$2"; shift 2;;
+                --kedb-id) KEDB_ID="$2"; KEDB_GIVEN=1; shift 2;;
+                --kedb-rev) KEDB_REV="$2"; KEDB_GIVEN=1; shift 2;;
+                --kedb-match) KEDB_MATCH="$2"; KEDB_GIVEN=1; shift 2;;
+                --kedb-predicted-verdict) KEDB_PRED_VERDICT="$2"; KEDB_GIVEN=1; shift 2;;
+                --kedb-predicted-action) KEDB_PRED_ACTION="$2"; KEDB_GIVEN=1; shift 2;;
                 --corroboration) CORROBORATION="$2"; shift 2;;
                 --escalation-of) ESCALATION_OF="$2"; shift 2;;
                 *) echo "Unknown arg: $1"; exit 1;;
@@ -545,20 +603,29 @@ case "$CMD" in
             require_page "$FP" "$ESCALATION_OF" || exit 1
         fi
 
-        # The KEDB flags: the caller's when it passes --kedb-match, else the channel's record of
-        # the alert's triage. A row never goes in without them. A value must be well formed,
-        # whichever its source, since the KEDB metrics are computed from them.
-        if [ -z "$KEDB_MATCH" ]; then
+        # The KEDB flags. Either the caller passes them, all of them, and they are used as passed;
+        # or it passes none and they come from the channel's record of the alert's triage. The two
+        # are never mixed: a flag beside a record's would store a row neither source describes.
+        # A row never goes in without them. A value must be well formed, whichever its source,
+        # since the KEDB metrics are computed from them.
+        if [ "$KEDB_GIVEN" = 0 ]; then
             fill_kedb_from_channel_record || exit 1
-        fi
-        [ -n "$KEDB_MATCH" ] && { KEDB_MATCH="$(one_of --kedb-match "$KEDB_MATCH" "$KEDB_MATCHES")" || exit 1; }
-        [ -n "$KEDB_ID" ] && { KEDB_ID="$(matching --kedb-id "$KEDB_ID" "$KEDB_ID_RE")" || exit 1; }
-        [ -n "$KEDB_REV" ] && { KEDB_REV="$(matching --kedb-rev "$KEDB_REV" "$KEDB_REV_RE")" || exit 1; }
-        [ -n "$KEDB_PRED_VERDICT" ] && { KEDB_PRED_VERDICT="$(one_of --kedb-predicted-verdict "$KEDB_PRED_VERDICT" "$VERDICTS")" || exit 1; }
-        [ -n "$KEDB_PRED_ACTION" ] && { KEDB_PRED_ACTION="$(one_of --kedb-predicted-action "$KEDB_PRED_ACTION" "$ACTION_LADDER")" || exit 1; }
-        if [ -n "$KEDB_ID" ] && [ "$KEDB_MATCH" != "exact" ] && [ "$KEDB_MATCH" != "family" ]; then
-            echo "--kedb-id needs --kedb-match exact or family" >&2
-            exit 1
+        else
+            if [ -z "$KEDB_MATCH" ]; then
+                echo "Refused: --kedb-match is required with any other --kedb-* flag, and may not be empty (exact|family|none|unavailable, or not_alert for an incident with no alert behind it); omit every --kedb-* flag to take them from the channel's record" >&2
+                exit 1
+            fi
+            if ! problem="$(kedb_flag_problems 2>&1)"; then
+                echo "$problem" >&2
+                exit 1
+            fi
+            if [ "$KEDB_MATCH" = "not_alert" ] && [ -n "$FP" ]; then
+                record="$(kedb_triage_record_path "$FP")" || exit 1
+                if [ -f "$record" ]; then
+                    echo "Refused: --kedb-match not_alert, but fingerprint '$FP' was triaged as an alert by the channel; omit the KEDB flags to take its record" >&2
+                    exit 1
+                fi
+            fi
         fi
         if [ -n "$CORROBORATION" ]; then
             # A JSON object of check id -> pass|fail|not-run, checked by SQLite's own JSON parser.
@@ -703,7 +770,7 @@ case "$CMD" in
         # KEDB: how its predictions fared, and which entries got it wrong. An entry mispredicts
         # when its predicted verdict differs from the final one: the operator's correction if
         # there is one, else the agent's. Only exact matches predict anything.
-        KEDB_ROWS=$(sql_run <<< "SELECT COUNT(*) FROM incidents WHERE kedb_match IS NOT NULL AND ${WINDOW};") || exit 1
+        KEDB_ROWS=$(sql_run <<< "SELECT COUNT(*) FROM incidents WHERE kedb_match IS NOT NULL AND kedb_match != 'not_alert' AND ${WINDOW};") || exit 1
         if [ "$KEDB_ROWS" != "0" ]; then
             FINAL="COALESCE(NULLIF(operator_verdict, ''), verdict)"
             EXACT=$(sql_run <<< "SELECT COUNT(*) FROM incidents WHERE kedb_match = 'exact' AND ${WINDOW};") || exit 1

@@ -123,7 +123,7 @@ test("an unreadable or malformed record is refused, not defaulted", () => {
   assert.notEqual(logWithoutFlags(db, "fp-nomatch").status, 0);
   const bogus = logWithoutFlags(db, "fp-bogus");
   assert.notEqual(bogus.status, 0);
-  assert.match(bogus.stderr, /Invalid --kedb-match/);
+  assert.match(bogus.stderr, /record .*kedb\.json is invalid: kedb_match .maybe. is not one of/);
   assert.equal(query(db, "SELECT COUNT(*) FROM incidents;"), "0");
 });
 
@@ -136,7 +136,7 @@ test("correct still works on a row filled from the record", () => {
   assert.equal(query(db, "SELECT operator_verdict, kedb_match FROM incidents WHERE id = 1;"), "noise|exact");
 });
 
-test("kedb-stats counts rows filled from records and reports none as unreported", () => {
+test("kedb-stats counts rows filled from records by kind, with zero unreported", () => {
   const db = scratchDb();
   channelRecord(db, "fp-exact", EXACT);
   channelRecord(db, "fp-none", { kedb_match: "none", kedb_rev: "aaaaaaa" });
@@ -154,4 +154,97 @@ test("kedb-stats counts rows filled from records and reports none as unreported"
   assert.equal(stats.exact, 1);
   assert.equal(stats.none, 1);
   assert.equal(stats.lookup_unavailable, 1);
+});
+
+// -- caller flags are used as passed, never mixed with the record --
+
+test("a KEDB flag without --kedb-match is refused, not completed from the record", () => {
+  const db = scratchDb();
+  channelRecord(db, "fp-1", EXACT);
+  for (const extra of [["--kedb-id", "falco/other"], ["--kedb-rev", "bbbbbbb"], ["--kedb-predicted-verdict", "noise"], ["--kedb-predicted-action", "log"]]) {
+    const result = logWithoutFlags(db, "fp-1", extra);
+    assert.notEqual(result.status, 0, extra.join(" "));
+    assert.match(result.stderr, /--kedb-match is required/, extra.join(" "));
+  }
+  assert.equal(query(db, "SELECT COUNT(*) FROM incidents;"), "0");
+});
+
+test("an explicitly empty --kedb-match is refused, not read as omitted", () => {
+  const db = scratchDb();
+  channelRecord(db, "fp-1", EXACT);
+  const result = logWithoutFlags(db, "fp-1", ["--kedb-match", ""]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /--kedb-match is required/);
+  assert.equal(query(db, "SELECT COUNT(*) FROM incidents;"), "0");
+});
+
+// -- a record is validated, and the refusal names it --
+
+test("a record that is empty, null, without a match, not an object or invalid is refused naming the record", () => {
+  const db = scratchDb();
+  channelRecord(db, "fp-empty", {}, "");
+  channelRecord(db, "fp-null", {}, JSON.stringify({ kedb_match: null }));
+  channelRecord(db, "fp-missing", {}, JSON.stringify({ recorded_at: "x" }));
+  channelRecord(db, "fp-array", {}, "[]");
+  channelRecord(db, "fp-bogus", { kedb_match: "bogus" });
+  channelRecord(db, "fp-badid", { kedb_match: "exact", kedb_id: "../../x" });
+  channelRecord(db, "fp-numid", {}, JSON.stringify({ kedb_match: "exact", kedb_id: 4 }));
+  for (const fp of ["fp-empty", "fp-null", "fp-missing", "fp-array", "fp-bogus", "fp-badid", "fp-numid"]) {
+    const result = logWithoutFlags(db, fp);
+    assert.notEqual(result.status, 0, fp);
+    assert.match(result.stderr, /Refused: .*record .*kedb\.json/, `${fp}: ${result.stderr}`);
+    assert.doesNotMatch(result.stderr, /unbound variable/, fp);
+    assert.doesNotMatch(result.stderr, /Invalid --kedb/, `${fp}: a bad record is not a bad flag: ${result.stderr}`);
+  }
+  assert.equal(query(db, "SELECT COUNT(*) FROM incidents;"), "0");
+});
+
+// -- incidents that are not alerts --
+
+test("an incident that is not an alert says so, and is neither unavailable nor in the alert count", () => {
+  const db = scratchDb();
+  const manual = logWithoutFlags(db, null, ["--kedb-match", "not_alert"]);
+  assert.equal(manual.status, 0, manual.stderr);
+  channelRecord(db, "fp-exact", EXACT);
+  assert.equal(logWithoutFlags(db, "fp-exact").status, 0);
+  assert.equal(query(db, "SELECT kedb_match FROM incidents WHERE id = 1;"), "not_alert");
+
+  const result = spawnSync("bash", [SCRIPT, "kedb-stats", "--json"], { env: { ...process.env, INCIDENTS_DB: db, SRE_KEDB_DIR: join(dirname(db), "absent") }, encoding: "utf8" });
+  const stats = JSON.parse(result.stdout);
+  assert.equal(stats.alerts, 1);
+  assert.equal(stats.lookup_unavailable, 0);
+  assert.equal(stats.unreported, 0);
+});
+
+test("not_alert takes no other KEDB flag, and is refused for a fingerprint the channel triaged", () => {
+  const db = scratchDb();
+  channelRecord(db, "fp-1", EXACT);
+  const mixed = logWithoutFlags(db, null, ["--kedb-match", "not_alert", "--kedb-id", "falco/_family"]);
+  assert.notEqual(mixed.status, 0);
+  assert.match(mixed.stderr, /not_alert/);
+  const triaged = logWithoutFlags(db, "fp-1", ["--kedb-match", "not_alert"]);
+  assert.notEqual(triaged.status, 0);
+  assert.match(triaged.stderr, /triaged as an alert/);
+  assert.equal(query(db, "SELECT COUNT(*) FROM incidents;"), "0");
+});
+
+test("the refusal for an incident with no fingerprint points to not_alert", () => {
+  const result = logWithoutFlags(scratchDb(), null);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /--kedb-match not_alert/);
+});
+
+// -- one data directory --
+
+test("an INCIDENTS_DB outside SRE_DATA_DIR is refused when the record is needed", () => {
+  const db = scratchDb();
+  const dataDir = mkdtempSync(join(tmpdir(), "sre-data-"));
+  channelRecord(db, "fp-1", EXACT);
+  const result = spawnSync("bash", [SCRIPT, "log", "--alert", "A", "--severity", "critical", "--verdict", "real", "--action", "monitoring", "--fingerprint", "fp-1"], {
+    env: { ...process.env, INCIDENTS_DB: db, SRE_DATA_DIR: dataDir },
+    encoding: "utf8",
+  });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /SRE_DATA_DIR/);
+  assert.match(result.stderr, new RegExp(dataDir));
 });

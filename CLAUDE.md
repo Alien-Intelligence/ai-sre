@@ -173,12 +173,15 @@ Optional flags: `--resolution`, `--related-mr`, `--namespace`, `--notes`, `--dur
 KEDB flags, so that every prediction can be checked against its outcome: `--kedb-match`,
 `--kedb-id`, `--kedb-rev`, `--kedb-predicted-verdict`, `--kedb-predicted-action`. You do not copy
 them: the channel recorded its KEDB result for the alert's fingerprint when it pushed the alert,
-and `log` fills the flags from that record whenever you omit `--kedb-match`. It refuses the row
+and `log` fills the flags from that record whenever you pass no `--kedb-*` flag. It refuses the row
 (non-zero exit, nothing written) when the fingerprint has no record, which means the alert was not
 triaged by the channel or is over 7 days old. Then pass the flags yourself, from the alert's meta:
 `--kedb-match exact|family|none` with the `--kedb-id` etc. the meta carries, or
-`--kedb-match unavailable` when the meta says so (the KEDB could not be consulted).
-Flags you pass win over the record. `--corroboration` is always yours: the result of each of the
+`--kedb-match unavailable` when the meta says so (the KEDB could not be consulted). Pass all of
+them or none: any `--kedb-*` flag needs a non-empty `--kedb-match` and is then used as passed, never
+mixed with the record. An incident with no alert behind it (a manual report, a request in Slack) takes
+`--kedb-match not_alert` and no other KEDB flag: it is not an alert, so it is left out of the match
+rate and never counted as unavailable. `--corroboration` is always yours: the result of each of the
 entry's checks as JSON (`'{"<check id>":"pass|fail|not-run"}'`).
 
 ### Main agent: when an operator disagrees with a verdict
@@ -767,6 +770,7 @@ startup briefing lists the open ones; `list_runbook_proposals` shows them, and
 - **Match rate**: `kedb_match=exact` over the window's firing alerts. `log` cannot write a row
   without the KEDB fields, so `unreported` only counts rows from before that. Rows whose KEDB
   lookup could not run at triage are `kedb_match=unavailable` (counted apart, `lookup_unavailable`).
+  `kedb_match=not_alert` rows (incidents with no alert) are not in the denominator at all.
 - **Precision**: among exact matches, how often `COALESCE(operator_verdict, verdict)` equals
   `kedb_predicted_verdict`, with no re-fire as `real` within 24 h of a benign verdict. This is
   why `correct` matters: an operator's correction is the only way a wrong prediction you
