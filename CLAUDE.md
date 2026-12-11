@@ -170,10 +170,16 @@ logged without one can never be the source of a proposal.
 
 Optional flags: `--resolution`, `--related-mr`, `--namespace`, `--notes`, `--duration`
 
-KEDB flags, copied from the alert's meta whenever it has them, so that every prediction can be
-checked against its outcome: `--kedb-match`, `--kedb-id`, `--kedb-rev`,
-`--kedb-predicted-verdict`, `--kedb-predicted-action`, and `--corroboration` with the result of
-each of the entry's checks as JSON (`'{"<check id>":"pass|fail|not-run"}'`).
+KEDB flags, so that every prediction can be checked against its outcome: `--kedb-match`,
+`--kedb-id`, `--kedb-rev`, `--kedb-predicted-verdict`, `--kedb-predicted-action`. You do not copy
+them: the channel recorded its KEDB result for the alert's fingerprint when it pushed the alert,
+and `log` fills the flags from that record whenever you omit `--kedb-match`. It refuses the row
+(non-zero exit, nothing written) when the fingerprint has no record, which means the alert was not
+triaged by the channel or is over 7 days old. Then pass the flags yourself, from the alert's meta:
+`--kedb-match exact|family|none` with the `--kedb-id` etc. the meta carries, or
+`--kedb-match unavailable` when the meta has no `kedb_match` (the KEDB could not be consulted).
+Flags you pass win over the record. `--corroboration` is always yours: the result of each of the
+entry's checks as JSON (`'{"<check id>":"pass|fail|not-run"}'`).
 
 ### Main agent: when an operator disagrees with a verdict
 
@@ -275,9 +281,9 @@ LAST: Log the result before returning:
     --verdict "<real|noise|false_positive|known_issue>" \
     --action "<auto_fixed|pending_escalation|ignored|monitoring>" \
     --cause "<brief cause>" \
-    --kedb-match "<kedb_match>" [--kedb-id "<kedb_id>"] [--kedb-rev "<kedb_rev>"] \
-    [--kedb-predicted-verdict "<v>" --kedb-predicted-action "<a>"] \
     [--corroboration '{"<check id>":"pass|fail|not-run"}']
+  (The KEDB flags are filled from the channel's record of this fingerprint. Add --kedb-match
+  "<kedb_match>" [--kedb-id ...] [--kedb-rev ...] only if log refuses the row for lack of them.)
 
 Report back in this format:
 - KEDB entry: <id or none>
@@ -757,9 +763,9 @@ startup briefing lists the open ones; `list_runbook_proposals` shows them, and
 
 `./scripts/incidents.sh kedb-stats [--days 7] [--json]` computes, from the incidents you log:
 
-- **Match rate**: `kedb_match=exact` over the window's firing alerts. An incident logged without
-  `--kedb-match` counts as an alert and not as a match, so a sub-agent that forgets the KEDB
-  flags lowers the rate. Copy them.
+- **Match rate**: `kedb_match=exact` over the window's firing alerts. `log` cannot write a row
+  without the KEDB fields, so `unreported` only counts rows from before that. Rows whose KEDB
+  lookup could not run at triage are `kedb_match=unavailable` (counted apart, `lookup_unavailable`).
 - **Precision**: among exact matches, how often `COALESCE(operator_verdict, verdict)` equals
   `kedb_predicted_verdict`, with no re-fire as `real` within 24 h of a benign verdict. This is
   why `correct` matters: an operator's correction is the only way a wrong prediction you
