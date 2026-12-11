@@ -105,10 +105,39 @@ test("the digest clock survives a restart, and a missing or corrupt file counts 
   assert.equal(createDigestClock(path).lastPostedAt(), 0);
   createDigestClock(path).markPosted(NOW);
   assert.equal(createDigestClock(path).lastPostedAt(), NOW);
-  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { lastPostedAt: NOW });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { lastPostedAt: NOW, failures: 0 });
 
   writeFileSync(path, "{ not json", "utf8");
   assert.equal(createDigestClock(path).lastPostedAt(), 0);
   writeFileSync(path, '{"lastPostedAt":"yesterday"}', "utf8");
   assert.equal(createDigestClock(path).lastPostedAt(), 0);
+});
+
+test("a digest clock names its digest in what it logs, so two clocks can be told apart", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "sre-digest-"));
+  const path = join(dir, "slack-kedb-digest.json");
+  writeFileSync(path, "{ not json", "utf8");
+  const logged = t.mock.method(console, "error", () => undefined);
+
+  createDigestClock(path, "kedb-digest").lastPostedAt();
+  createDigestClock(path).lastPostedAt();
+
+  const lines = logged.mock.calls.map((call) => String(call.arguments[0]));
+  assert.match(lines[0] ?? "", /^\[kedb-digest\] /);
+  assert.match(lines[1] ?? "", /^\[escalation-digest\] /);
+});
+
+test("the failure count is kept with the clock across a restart, reset by a post, and absent in an older file means zero", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sre-digest-"));
+  const path = join(dir, "slack-kedb-digest.json");
+  const clock = createDigestClock(path, "kedb-digest");
+  clock.setFailures(2);
+  assert.equal(createDigestClock(path, "kedb-digest").failures(), 2);
+  assert.equal(createDigestClock(path, "kedb-digest").lastPostedAt(), 0);
+  clock.markPosted(NOW);
+  assert.equal(createDigestClock(path, "kedb-digest").failures(), 0);
+
+  writeFileSync(path, JSON.stringify({ lastPostedAt: NOW }), "utf8");
+  assert.equal(createDigestClock(path).failures(), 0);
+  assert.equal(createDigestClock(path).lastPostedAt(), NOW);
 });

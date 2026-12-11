@@ -232,6 +232,7 @@ fewer false investigations and faster response to real incidents.
 ./scripts/incidents.sh resolve --id 42 --resolution "what fixed it"      # Mark resolved
 ./scripts/incidents.sh correct --id 42 --verdict noise --by Leo           # Operator's verdict
 ./scripts/incidents.sh mark-escalated --id 42 [--escalation-of <fp>]      # After escalate paged
+./scripts/incidents.sh kedb-stats [--days 7] [--json]                     # KEDB match rate and precision (read-only)
 ```
 
 ### Sub-Agent Prompt Template
@@ -751,6 +752,32 @@ entry never goes below `fyi` and never gets an `auto_fix`; an `auto_fix` must be
 catalog action and target. Reminders come after 24 h, and a proposal expires after 7 days. Your
 startup briefing lists the open ones; `list_runbook_proposals` shows them, and
 `withdraw_runbook_proposal` withdraws one you no longer stand behind.
+
+### How the KEDB is measured
+
+`./scripts/incidents.sh kedb-stats [--days 7] [--json]` computes, from the incidents you log:
+
+- **Match rate**: `kedb_match=exact` over the window's firing alerts. An incident logged without
+  `--kedb-match` counts as an alert and not as a match, so a sub-agent that forgets the KEDB
+  flags lowers the rate. Copy them.
+- **Precision**: among exact matches, how often `COALESCE(operator_verdict, verdict)` equals
+  `kedb_predicted_verdict`, with no re-fire as `real` within 24 h of a benign verdict. This is
+  why `correct` matters: an operator's correction is the only way a wrong prediction you
+  believed is ever counted.
+- **Escalations avoided**, **wrong** entries (2 or more mispredictions), **stale** entries (no
+  match in 30 days), the learning loop's counts, and alerts with no entry that fired 3 or more
+  times.
+
+slack-sre posts these as the weekly digest on Mondays, in code: you do not write it. An operator's
+question about the numbers is answered from that message, or by a sub-agent that runs
+`kedb-stats`. The digest names a wrong entry's open proposal (`KB-<n>`) if there is one.
+
+You never see the digest (the channel drops bot messages), so the channel prompts you itself: when
+an entry revision has mispredicted twice in 30 days and has no open proposal, you get an event
+`type="kedb_entry_wrong"` with `entry_id`, `kedb_rev`, `mispredictions` and `incident_ids`, once per
+revision. Have a sub-agent read the entry and those incidents, and either propose a change
+(`propose_runbook_update`, one of those incidents as `incident_id`) or, if the entry is right and
+the verdicts were wrong, say why in the incident's thread. A revised entry is counted from zero.
 
 ## Alert Playbooks
 

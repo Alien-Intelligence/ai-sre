@@ -39,6 +39,11 @@ export interface RunOptions {
   timeoutMs: number;
   input?: string;
   env?: NodeJS.ProcessEnv;
+  /**
+   * Run the process as the leader of its own process group and, on a timeout or overflow, kill
+   * the whole group: a script's children (sqlite3, git) do not outlive it.
+   */
+  killProcessGroup?: boolean;
 }
 
 /**
@@ -48,7 +53,12 @@ export interface RunOptions {
  */
 export function runProcess(command: string, args: string[], options: RunOptions): Promise<ProcessResult> {
   const work = new Promise<ProcessResult>((resolve, reject) => {
-    const child = spawn(command, args, { cwd: options.cwd, env: options.env ?? process.env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: options.env ?? process.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: options.killProcessGroup === true,
+    });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let size = 0;
@@ -56,7 +66,15 @@ export function runProcess(command: string, args: string[], options: RunOptions)
     const fail = (error: Error) => {
       if (failed) return;
       failed = true;
-      child.kill("SIGKILL");
+      if (options.killProcessGroup === true && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          // The group is already gone: nothing left to kill.
+        }
+      } else {
+        child.kill("SIGKILL");
+      }
       reject(error);
     };
     const collect = (into: Buffer[]) => (chunk: Buffer) => {

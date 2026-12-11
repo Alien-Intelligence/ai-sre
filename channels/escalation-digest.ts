@@ -62,49 +62,68 @@ export function buildEscalationDigest(
 export interface DigestClock {
   /** When the digest last went out (ms), 0 when it never has. */
   lastPostedAt(): number;
+  /** Marks the digest posted, and resets the failure count. */
   markPosted(at: number): void;
+  /** Consecutive failed attempts to build the digest since it last went out; survives a restart. */
+  failures(): number;
+  setFailures(count: number): void;
 }
 
 /**
  * The digest's clock, persisted at `path`. Unreadable or malformed, it says so and counts as
  * never posted: one extra digest is better than a channel that will not start.
  */
-export function createDigestClock(path: string): DigestClock {
+export function createDigestClock(path: string, label = "escalation-digest"): DigestClock {
   let last = 0;
+  let failed = 0;
   try {
     const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
     if (typeof parsed === "object" && parsed !== null && "lastPostedAt" in parsed && typeof parsed.lastPostedAt === "number") {
       last = parsed.lastPostedAt;
+      // Files written before the failure count existed have none: that is zero failures.
+      if ("failures" in parsed && typeof parsed.failures === "number" && Number.isInteger(parsed.failures) && parsed.failures >= 0) {
+        failed = parsed.failures;
+      }
     } else {
-      console.error(`[escalation-digest] ${path} has no numeric lastPostedAt; treating the digest as never posted`);
+      console.error(`[${label}] ${path} has no numeric lastPostedAt; treating the digest as never posted`);
     }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
       console.error(
-        `[escalation-digest] could not read ${path}; treating the digest as never posted:`,
+        `[${label}] could not read ${path}; treating the digest as never posted:`,
         err instanceof Error ? err.message : String(err)
       );
     }
   }
 
+  const persist = (): void => {
+    const temp = `${path}.tmp`;
+    try {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(temp, JSON.stringify({ lastPostedAt: last, failures: failed }), "utf8");
+      renameSync(temp, path);
+    } catch (err) {
+      // In memory it is still recorded, so this process will not repeat it; a restart might.
+      console.error(`[${label}] failed to persist ${path}:`, err instanceof Error ? err.message : String(err));
+      try {
+        unlinkSync(temp);
+      } catch {
+        // Nothing to clean up, or the directory is unwritable: the error above says which.
+      }
+    }
+  };
+
   return {
     lastPostedAt: () => last,
     markPosted(at) {
       last = at;
-      const temp = `${path}.tmp`;
-      try {
-        mkdirSync(dirname(path), { recursive: true });
-        writeFileSync(temp, JSON.stringify({ lastPostedAt: at }), "utf8");
-        renameSync(temp, path);
-      } catch (err) {
-        // In memory it is still marked, so this process will not repeat it; a restart might.
-        console.error(`[escalation-digest] failed to persist ${path}:`, err instanceof Error ? err.message : String(err));
-        try {
-          unlinkSync(temp);
-        } catch {
-          // Nothing to clean up, or the directory is unwritable: the error above says which.
-        }
-      }
+      failed = 0;
+      persist();
+    },
+    failures: () => failed,
+    setFailures(count) {
+      failed = count;
+      persist();
     },
   };
 }
