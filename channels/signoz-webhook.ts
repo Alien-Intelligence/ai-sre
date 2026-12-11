@@ -87,7 +87,7 @@ const DATA_DIR = process.env.SRE_DATA_DIR ?? join(dirname(dirname(resolve(fileUR
 const WATCHDOG_LAST_RESTART_PATH = process.env.SRE_WATCHDOG_LAST_RESTART_PATH ?? DEFAULT_WATCHDOG_LAST_RESTART_PATH;
 // The cause the watchdog names when no restart can fix the session (an expired OAuth token)
 const SESSION_CAUSE_PATH = process.env.SRE_SESSION_CAUSE_PATH ?? DEFAULT_SESSION_CAUSE_PATH;
-// The sre-kedb checkout (INSTALL.md §4b). Missing or broken, alerts go out with kedb_match=none.
+// The sre-kedb checkout (INSTALL.md §4b). Missing or broken, alerts go out with kedb_match=unavailable.
 const KEDB_DIR = process.env.SRE_KEDB_DIR ?? DEFAULT_KEDB_DIR;
 
 // Bounds on everything this process waits for (CLAUDE_ERROR_PATTERNS.md §14). A run request
@@ -169,7 +169,7 @@ Each alert has these meta attributes:
 - cluster: the affected cluster (if available from labels)
 - namespace: the affected namespace (if available from labels)
 - fingerprint: unique alert instance identifier (use to track firing→resolved pairs)
-- kedb_match: "exact" (a signature entry of the Known Error Database matched), "family" (only its family entry did) or "none"
+- kedb_match: "exact" (a signature entry of the Known Error Database matched), "family" (only its family entry did), "none" (no entry applies) or "unavailable" (the KEDB could not be consulted; treat as none)
 - kedb_id, kedb_rev: the matched entry and the KEDB revision (when there is a match / when the KEDB loaded)
 - kedb_predicted_verdict, kedb_predicted_action: what the entry predicts when no benign cause is verified
 - kedb_hint: benign causes whose event signature fully matches the alert's labels (a hint, never proof)

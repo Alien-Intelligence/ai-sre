@@ -34,6 +34,12 @@ test("the payload sits between nonce delimiters, then the KEDB block follows", (
   assert.equal(lines.at(-1), "--- KEDB (rev aaaaaaa): no entry matches this alert; use playbooks/ and the CLAUDE.md mapping ---");
 });
 
+test("the meta of an alert pushed while the KEDB was unavailable says so, not none", () => {
+  const { meta } = composeAlertEvent(alert(), "firing", { kind: "unavailable", reason: "no checkout" }, "1a2b3c4d");
+  assert.equal(meta.kedb_match, "unavailable");
+  assert.equal(meta.kedb_rev, undefined);
+});
+
 test("a fresh nonce is drawn for every alert", () => {
   const a = composeAlertEvent(alert(), "firing", NONE).content.split("\n")[0];
   const b = composeAlertEvent(alert(), "firing", NONE).content.split("\n")[0];

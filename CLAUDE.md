@@ -177,7 +177,7 @@ and `log` fills the flags from that record whenever you omit `--kedb-match`. It 
 (non-zero exit, nothing written) when the fingerprint has no record, which means the alert was not
 triaged by the channel or is over 7 days old. Then pass the flags yourself, from the alert's meta:
 `--kedb-match exact|family|none` with the `--kedb-id` etc. the meta carries, or
-`--kedb-match unavailable` when the meta has no `kedb_match` (the KEDB could not be consulted).
+`--kedb-match unavailable` when the meta says so (the KEDB could not be consulted).
 Flags you pass win over the record. `--corroboration` is always yours: the result of each of the
 entry's checks as JSON (`'{"<check id>":"pass|fail|not-run"}'`).
 
@@ -690,7 +690,8 @@ against it in code, before you see the alert, and tells you the result:
   before you may treat it as that benign cause, the false trails, and the entry file.
 - `kedb_match=family`: only the family entry matched, which is the converted playbook. Behave
   as you did with the playbook.
-- `kedb_match=none`: no entry, or the KEDB is unavailable. Use the playbook mapping below.
+- `kedb_match=none`: no entry applies. Use the playbook mapping below.
+- `kedb_match=unavailable`: the KEDB could not be consulted. Use the playbook mapping below.
 
 How to use it:
 
@@ -702,7 +703,7 @@ How to use it:
 3. **Never edit the KEDB yourself.** Never run git on it, never write its files. You change an
    entry only by proposing it (next section); code commits it after Leo approves.
 
-The mapping below stays for one release, as the fallback when `kedb_match=none`.
+The mapping below stays for one release, as the fallback when `kedb_match` is `none` or `unavailable`.
 
 ### Learning loop: proposing a runbook change
 

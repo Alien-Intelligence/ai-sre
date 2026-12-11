@@ -328,7 +328,7 @@ test("meta carries the match, the short rev and the prediction", async () => {
   });
   assert.deepEqual(kedbMeta(matchAlert(idx, alert({ alertname: "Falco Event Surge" }))), { kedb_match: "family", kedb_rev: "aaaaaaa", kedb_id: "falco/_family" });
   assert.deepEqual(kedbMeta({ kind: "none", rev: SHA_A }), { kedb_match: "none", kedb_rev: "aaaaaaa" });
-  assert.deepEqual(kedbMeta({ kind: "unavailable", reason: "x" }), { kedb_match: "none" });
+  assert.deepEqual(kedbMeta({ kind: "unavailable", reason: "x" }), { kedb_match: "unavailable" });
 });
 
 test("the KEDB block names the entry, the prediction, the checks and the file", async () => {
