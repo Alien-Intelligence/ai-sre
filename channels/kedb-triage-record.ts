@@ -14,7 +14,7 @@
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fingerprintDir } from "./alert-payload-store.js";
-import { type KedbMatch, kedbTriageFields } from "./kedb-index.js";
+import { type KedbAlert, type KedbLookup, type KedbMatch, kedbTriageFields } from "./kedb-index.js";
 import { withTimeout } from "./with-timeout.js";
 
 export const KEDB_TRIAGE_FILE = "kedb.json";
@@ -32,14 +32,27 @@ export interface KedbTriageRecorder {
   record(fingerprint: string | undefined, match: KedbMatch): Promise<void>;
 }
 
+/**
+ * Matches the alert against the KEDB and records the result, in that order, and returns the
+ * match only once the record is on disk: the push that follows tells the session to log this
+ * alert, and incidents.sh reads the record then. Never rejects (lookup() and record() do not).
+ */
+export async function lookupAndRecord(alert: KedbAlert & { fingerprint?: string }, lookup: KedbLookup, recorder: KedbTriageRecorder): Promise<KedbMatch> {
+  const match = await lookup.lookup(alert);
+  await recorder.record(alert.fingerprint, match);
+  return match;
+}
+
 export function createKedbTriageRecorder(options: KedbTriageRecorderOptions): KedbTriageRecorder {
   const { dir, now = Date.now, log = (line) => console.error(line) } = options;
+  let sequence = 0;
 
   async function write(fingerprint: string | undefined, match: KedbMatch): Promise<void> {
     const fpDir = join(dir, fingerprintDir(fingerprint));
     await mkdir(fpDir, { recursive: true, mode: 0o700 });
     const path = join(fpDir, KEDB_TRIAGE_FILE);
-    const temp = `${path}.${process.pid}.tmp`;
+    // Unique per write: two records of one fingerprint in flight must not share a temporary file.
+    const temp = `${path}.${process.pid}-${sequence++}.tmp`;
     const record = { recorded_at: new Date(now()).toISOString(), ...kedbTriageFields(match) };
     try {
       await writeFile(temp, JSON.stringify(record), { mode: 0o600 });

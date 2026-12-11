@@ -11,7 +11,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fingerprintDir } from "./alert-payload-store.js";
 import { createKedbLookup, type KedbAlert } from "./kedb-index.js";
-import { createKedbTriageRecorder, KEDB_TRIAGE_FILE } from "./kedb-triage-record.js";
+import { spawnSync } from "node:child_process";
+import { dataDirFromEnv } from "./data-dir.js";
+import { createKedbTriageRecorder, KEDB_TRIAGE_FILE, lookupAndRecord } from "./kedb-triage-record.js";
 import { FALCO_FAMILY, HISTORY_ENTRY } from "./kedb-test-entries.js";
 
 const SHA = "a".repeat(40);
@@ -110,4 +112,48 @@ test("a store that cannot be written is logged, never thrown", async () => {
   await recorder.record("fp-x", { kind: "none", rev: SHA });
   assert.equal(logs.length, 1);
   assert.match(logs[0], /could not record the KEDB result of "fp-x"/);
+});
+
+test("concurrent records of one fingerprint do not collide on a temporary file", async () => {
+  const { dir, logs, recorder, lookup } = setup();
+  const matches = await Promise.all([UNRELATED, SHELL_HISTORY, OTHER_FALCO].map((a) => lookup.lookup(a)));
+  await Promise.all(Array.from({ length: 30 }, (_, i) => recorder.record("fp-race", matches[i % 3])));
+  assert.deepEqual(logs, []);
+  assert.ok(["exact", "family", "none"].includes(recorded(dir, "fp-race").kedb_match));
+});
+
+test("the KEDB result is recorded before lookupAndRecord returns, so before the push", async () => {
+  const { dir, recorder, lookup } = setup();
+  const events: string[] = [];
+  const slow = {
+    record: async (fingerprint: string | undefined, match: Parameters<typeof recorder.record>[1]) => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await recorder.record(fingerprint, match);
+      events.push("recorded");
+    },
+  };
+  const match = await lookupAndRecord({ labels: SHELL_HISTORY.labels, annotations: {}, fingerprint: "fp-order" }, lookup, slow);
+  events.push("push");
+  assert.deepEqual(events, ["recorded", "push"]);
+  assert.equal(match.kind, "exact");
+  assert.equal(recorded(dir, "fp-order").kedb_match, "exact");
+});
+
+test("the path the channel writes is the path incidents.sh reads, given the same environment", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "sre-data-dir-"));
+  const env = { SRE_DATA_DIR: dataDir };
+  // What signoz-webhook does at startup, from the same variable
+  const resolved = dataDirFromEnv(env, join(tmpdir(), "unused-default"));
+  assert.equal(resolved, dataDir);
+  const recorder = createKedbTriageRecorder({ dir: join(resolved, "alert-payloads"), log: () => {} });
+  const lookup = createKedbLookup({ dir: checkout(), timeoutMs: 2000, log: () => {} });
+  await recorder.record("fp-env", await lookup.lookup(SHELL_HISTORY));
+
+  const result = spawnSync("bash", ["scripts/incidents.sh", "log", "--alert", "A", "--severity", "critical", "--verdict", "real", "--action", "monitoring", "--fingerprint", "fp-env"], {
+    env: { ...process.env, SRE_DATA_DIR: dataDir, INCIDENTS_DB: "" },
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const row = spawnSync("sqlite3", [join(dataDir, "incidents.db"), "SELECT kedb_match, kedb_id FROM incidents;"], { encoding: "utf8" }).stdout.trim();
+  assert.equal(row, "exact|falco/delete-or-rename-shell-history");
 });

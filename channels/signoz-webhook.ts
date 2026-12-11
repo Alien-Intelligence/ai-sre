@@ -52,7 +52,8 @@ import { createSlackPostClient, createSlackPoster, type SlackPoster } from "./sl
 import { createAlertPayloadStore } from "./alert-payload-store.js";
 import { requireLoopbackHost } from "./bind-address.js";
 import { createKedbLookup, DEFAULT_KEDB_DIR } from "./kedb-index.js";
-import { createKedbTriageRecorder } from "./kedb-triage-record.js";
+import { createKedbTriageRecorder, lookupAndRecord } from "./kedb-triage-record.js";
+import { dataDirFromEnv } from "./data-dir.js";
 import type { TicketOutcome } from "./alert-ticket.js";
 import { createAlertTicketStore } from "./alert-ticket-store.js";
 import { createAlertTicketer, DEFAULT_SENTINEL_DIR, readTicketKinds } from "./alert-ticket.js";
@@ -82,7 +83,7 @@ const JIRA = readJiraConfig(process.env);
 // The read-only sentinel clone the KEDB's auto_fix check reads too; its incidents.json lists the ticket kinds
 const SENTINEL_DIR = process.env.SRE_SENTINEL_DIR ?? DEFAULT_SENTINEL_DIR;
 // Same data/ directory as slack-sre.ts, trivy-webhook.ts and incidents.db
-const DATA_DIR = process.env.SRE_DATA_DIR ?? join(dirname(dirname(resolve(fileURLToPath(import.meta.url)))), "data");
+const DATA_DIR = dataDirFromEnv(process.env, join(dirname(dirname(resolve(fileURLToPath(import.meta.url)))), "data"));
 // The session watchdog's restart record (scripts/session-watchdog.sh), reported by /health/session
 const WATCHDOG_LAST_RESTART_PATH = process.env.SRE_WATCHDOG_LAST_RESTART_PATH ?? DEFAULT_WATCHDOG_LAST_RESTART_PATH;
 // The cause the watchdog names when no restart can fix the session (an expired OAuth token)
@@ -273,11 +274,8 @@ async function pushToSession(alerts: AlertmanagerAlert[], groupStatus: Alertmana
   const items = await Promise.all(
     alerts.map(async (alert) => {
       void alertPayloads.retain(alert, groupStatus);
-      const match = await kedb.lookup(alert);
-      // Awaited: the push tells the session to log this alert, so the record incidents.sh
-      // reads must exist by then. record() never rejects and is bounded.
-      await kedbTriage.record(alert.fingerprint, match);
-      return { alert, kedb: match };
+      // Returns once the record incidents.sh reads is written: the push tells the session to log.
+      return { alert, kedb: await lookupAndRecord(alert, kedb, kedbTriage) };
     })
   );
   const event = composeGroupEvent(items, groupStatus, ticket);
