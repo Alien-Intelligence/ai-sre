@@ -770,8 +770,14 @@ startup briefing lists the open ones; `list_runbook_proposals` shows them, and
 
 slack-sre posts these as the weekly digest on Mondays, in code: you do not write it. An operator's
 question about the numbers is answered from that message, or by a sub-agent that runs
-`kedb-stats`. The digest names a wrong entry's open proposal (`KB-<n>`) if there is one; it does
-not create one, so an entry it lists as wrong without a proposal is yours to review and propose.
+`kedb-stats`. The digest names a wrong entry's open proposal (`KB-<n>`) if there is one.
+
+You never see the digest (the channel drops bot messages), so the channel prompts you itself: when
+an entry revision has mispredicted twice in 30 days and has no open proposal, you get an event
+`type="kedb_entry_wrong"` with `entry_id`, `kedb_rev`, `mispredictions` and `incident_ids`, once per
+revision. Have a sub-agent read the entry and those incidents, and either propose a change
+(`propose_runbook_update`, one of those incidents as `incident_id`) or, if the entry is right and
+the verdicts were wrong, say why in the incident's thread. A revised entry is counted from zero.
 
 ## Alert Playbooks
 

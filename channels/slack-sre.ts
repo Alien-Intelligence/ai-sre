@@ -51,6 +51,7 @@ import { buildEscalationDigest, createDigestClock } from "./escalation-digest.js
 import { isDailySlotDue, parseHourUtc } from "./daily-slot.js";
 import { createKedbDigest, fetchKedbStats, KEDB_DIGEST_DAYS, kedbDigestPaths } from "./kedb-digest.js";
 import { startGuardedInterval } from "./guarded-interval.js";
+import { createKedbReviewPrompter, REVIEW_PROMPT_WINDOW_DAYS } from "./kedb-review-prompt.js";
 import { slackPermalink } from "./kedb-approval.js";
 import { createSlackPostClient, createSlackPoster, describePostFailure, SlackPostRejected } from "./slack-poster.js";
 import { withTimeout } from "./with-timeout.js";
@@ -1381,6 +1382,31 @@ if (kedbLoop !== undefined) {
         kedbSweeping = false;
       });
   }, KEDB_SWEEP_INTERVAL_MS);
+}
+
+// An entry that keeps mispredicting is put to the agent, once per entry revision. Its own timer
+// too: it runs kedb-stats, and only where the learning loop is on, since a prompt asks the agent
+// for a proposal.
+const KEDB_REVIEW_INTERVAL_MS = 15 * 60 * 1000;
+if (kedbLoop !== undefined) {
+  const reviewPrompter = createKedbReviewPrompter({
+    fetchStats: () =>
+      fetchKedbStats({
+        scriptPath: KEDB_DIGEST_PATHS.scriptPath,
+        dbPath: KEDB_DIGEST_PATHS.dbPath,
+        kedbDir: KEDB_DIR,
+        days: REVIEW_PROMPT_WINDOW_DAYS,
+        timeoutMs: KEDB_STATS_TIMEOUT_MS,
+      }),
+    notifyAgent,
+    markerPath: join(DATA_DIR, "kedb-review-prompts.json"),
+    log: (line) => console.error(line),
+  });
+  startGuardedInterval(
+    () => reviewPrompter.tick(),
+    KEDB_REVIEW_INTERVAL_MS,
+    (err) => console.error(`[slack-sre] KEDB review prompt failed: ${err instanceof Error ? err.message : String(err)}`)
+  );
 }
 
 // The weekly KEDB digest runs on its own timer, never inside nagSweep: its stats run is bounded

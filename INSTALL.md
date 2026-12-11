@@ -260,10 +260,16 @@ loop numbers read `data/kedb-proposals.json`; unreadable, they are reported unav
 
 `slack-sre` posts the same numbers as one top-level message, no mention, on **Monday at 08:00
 UTC** (`KEDB_DIGEST_HOUR_UTC`, default 8). When it last went out is in
-`data/slack-kedb-digest.json`, so the nightly restart neither skips nor repeats it. A deployment
+`data/slack-kedb-digest.json` together with the count of failed attempts, so the nightly restart
+neither skips nor repeats it nor forgets that it was failing. The digest runs on its own timer, not
+inside the escalation sweep. A deployment
 with no such file posts the first digest at once rather than waiting for Monday. A week with no
 alerts posts nothing. If the numbers cannot be computed three times in a row (the log has each
 reason, prefixed `[kedb-digest]`) it posts a one-line warning and tries again next Monday.
+
+Every 15 minutes (only while the learning loop is on) `slack-sre` also runs `kedb-stats` over 30
+days and, for an entry revision that mispredicted twice with no proposal open, sends the agent a
+`kedb_entry_wrong` event once. What it already prompted is in `data/kedb-review-prompts.json`.
 
 Since 0.9.1 the loop also reads `data/incidents.db` (read-only, through `sqlite3`): a
 proposal's `fingerprint` must be the one its incident was logged with. A proposal whose
