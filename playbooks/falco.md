@@ -98,7 +98,7 @@ After investigation, recommend ONE of:
   hypotheses you considered
 
 - **Tag as known noise** — only if the same Falco rule has fired as noise repeatedly for the
-  same workload. Log via `incidents.sh log --verdict noise --action ignored` and propose alert
+  same workload. Log via `incidents.sh log --alert "<name>" --severity "<sev>" --fingerprint "<fp>" --verdict noise --action ignored` (no `--kedb-*` flags: the channel's record fills them) and propose alert
   tuning to the ops team via `/noise-report` (e.g. "exclude workload-X from rule-Y", "raise priority
   threshold").
 

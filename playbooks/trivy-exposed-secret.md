@@ -29,3 +29,10 @@ thread given by the event's `thread_ts`, with `reply`.
      a. Rotate the secret if it's real (revoke + reissue)
      b. Rebuild the image without the secret (use Kubernetes Secrets / External Secrets instead)
 5. NEVER auto-fix — secret rotation requires human judgment.
+6. Log the outcome with the finding's fingerprint (`meta.fingerprint`, `trivy-secret-…`) and no
+   `--kedb-*` flag: the channel recorded the KEDB result when it pushed the finding, and `log`
+   fills the flags from it.
+   ```bash
+   ./scripts/incidents.sh log --alert "Exposed secret" --severity "<sev>" --fingerprint "<trivy-secret-…>" \
+     --verdict real --action pending_escalation --cause "<what was exposed, where>"
+   ```

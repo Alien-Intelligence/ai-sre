@@ -522,8 +522,9 @@ Some alerts can be dismissed immediately from the meta alone:
   (meta `alert_count`, `fingerprints`). Triage each alert in it on its own.
 - **Info severity on dev**: Log briefly, no investigation needed.
 - **A KEDB known issue**: `kedb_match=exact` with `kedb_predicted_action` `ignore` or `log` and
-  no security flag in the KEDB block (e.g. `tenant-inactive/tenant-test-401`). Log it with its
-  KEDB fields as the entry says; no investigation, no Slack message.
+  no security flag in the KEDB block (e.g. `tenant-inactive/tenant-test-401`). Log it with
+  `--alert` and `--fingerprint` and no `--kedb-*` flag (the channel's record fills them); no
+  investigation, no Slack message.
 
 If the alert passes this filter, proceed to Step 2.
 
