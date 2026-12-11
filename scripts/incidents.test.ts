@@ -30,17 +30,21 @@ function query(db: string, sql: string): string {
   return spawnSync("sqlite3", [db, sql], { encoding: "utf8" }).stdout.trim();
 }
 
-function logIncident(db: string, overrides: Record<string, string> = {}) {
-  const fields: Record<string, string> = {
+// Rows carry `--kedb-match none` unless a test says otherwise: the write path refuses a row
+// without KEDB fields. A null override drops the flag, which is how a test omits it.
+function logIncident(db: string, overrides: Record<string, string | null> = {}) {
+  const fields: Record<string, string | null> = {
     "--alert": "High Error Rate",
     "--severity": "critical",
     "--verdict": "real",
     "--action": "pending_escalation",
     "--cluster": "platform-prod",
     "--fingerprint": "fp-1",
+    "--kedb-match": "none",
     ...overrides,
   };
-  return run(db, "log", ...Object.entries(fields).flat());
+  const args = Object.entries(fields).flatMap(([flag, value]) => (value === null ? [] : [flag, value]));
+  return run(db, "log", ...args);
 }
 
 const HOSTILE = "x'); DROP TABLE incidents; --";
@@ -265,7 +269,7 @@ test("a database with some KEDB columns already gets only the missing ones", () 
   for (const column of KEDB_COLUMNS) assert.ok(columns(db).includes(column), column);
 });
 
-test("log stores the KEDB fields, and NULL when they are not given", () => {
+test("log stores the KEDB fields it is given, and NULL for the optional ones it is not", () => {
   const db = scratchDb();
   assert.equal(logIncident(db, KEDB_FLAGS).status, 0);
   assert.equal(logIncident(db, { "--fingerprint": "fp-2" }).status, 0);
@@ -273,7 +277,7 @@ test("log stores the KEDB fields, and NULL when they are not given", () => {
     query(db, "SELECT kedb_id, kedb_rev, kedb_match, kedb_predicted_verdict, kedb_predicted_action, corroboration FROM incidents WHERE id = 1;"),
     'falco/delete-or-rename-shell-history|a1b2c3d|exact|real|page|{"serial-login":"pass","short-session":"not-run"}'
   );
-  assert.equal(query(db, "SELECT kedb_id IS NULL, kedb_match IS NULL, corroboration IS NULL FROM incidents WHERE id = 2;"), "1|1|1");
+  assert.equal(query(db, "SELECT kedb_id IS NULL, kedb_match, corroboration IS NULL FROM incidents WHERE id = 2;"), "1|none|1");
 });
 
 test("malformed or hostile KEDB flags are rejected and nothing is logged", () => {
@@ -295,7 +299,7 @@ test("malformed or hostile KEDB flags are rejected and nothing is logged", () =>
     assert.notEqual(result.status, 0, `${flag} ${value}`);
     assert.match(result.stderr, /Invalid/, `${flag} ${value}`);
   }
-  const noMatch = logIncident(db, { "--kedb-id": "falco/_family" });
+  const noMatch = logIncident(db, { "--kedb-id": "falco/_family", "--kedb-match": "none" });
   assert.notEqual(noMatch.status, 0);
   assert.match(noMatch.stderr, /--kedb-id needs --kedb-match/);
   assert.equal(query(db, "SELECT COUNT(*) FROM incidents;"), "0");
@@ -353,6 +357,8 @@ test("briefing reports KEDB predictions and the entries that got them wrong", ()
 test("briefing leaves the KEDB section out until an incident carries a KEDB field", () => {
   const db = scratchDb();
   logIncident(db);
+  // A row from before the write path required the flags
+  query(db, "UPDATE incidents SET kedb_match = NULL;");
   assert.doesNotMatch(run(db, "briefing").stdout, /KEDB/);
 });
 
@@ -451,7 +457,7 @@ test("escalated is refused when nothing was paged, and nothing is logged", () =>
 
 test("escalated needs a fingerprint", () => {
   const db = scratchDb();
-  const result = run(db, "log", "--alert", "X", "--severity", "critical", "--verdict", "real", "--action", "escalated");
+  const result = run(db, "log", "--alert", "X", "--severity", "critical", "--verdict", "real", "--action", "escalated", "--kedb-match", "none");
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /needs --fingerprint/);
 });
@@ -547,7 +553,7 @@ test("mark-escalated checks its id, the incident's fingerprint and the linked pa
   const db = scratchDb();
   writeEscalations(db, [{ alertFingerprint: "paged", severity: "critical", escalatedAt: Date.now() }]);
   assert.equal(logIncident(db, { "--fingerprint": "e3ba31214e99b763" }).status, 0);
-  assert.equal(run(db, "log", "--alert", "X", "--severity", "critical", "--verdict", "real", "--action", "pending_escalation").status, 0);
+  assert.equal(run(db, "log", "--alert", "X", "--severity", "critical", "--verdict", "real", "--action", "pending_escalation", "--kedb-match", "none").status, 0);
 
   assert.match(run(db, "mark-escalated", "--id", "9").stderr, /No incident with id 9/);
   assert.match(run(db, "mark-escalated", "--id", "2").stderr, /logged without a fingerprint/);
