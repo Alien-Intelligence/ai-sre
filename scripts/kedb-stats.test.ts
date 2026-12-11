@@ -154,6 +154,9 @@ test("match rate is exact matches over the window's firing alerts, with the rest
   assert.equal(out.none, 4);
   assert.equal(out.unreported, 1);
   assert.equal(out.match_rate, 0.4);
+  // The thresholds the lists were cut by travel with the numbers, so a reader need not repeat them
+  assert.equal(out.stale_days, 30);
+  assert.equal(out.uncovered_min_fires, 3);
 });
 
 test("precision counts an operator correction and a re-fire as real against the entry that predicted it", () => {

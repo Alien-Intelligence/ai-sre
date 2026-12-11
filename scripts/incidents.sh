@@ -359,11 +359,12 @@ kedb_stats() {
     local result
     result="$(jq -n --argjson days "$days" --arg since "$since" --argjson counts "$counts" --argjson predictions "$predictions" \
         --argjson wrong "$wrong" --argjson uncovered "$uncovered" --argjson avoided "$avoided" --argjson stale "$stale" \
-        --argjson loop "$loop" --argjson open_by_entry "$open_by_entry" --arg kedb_error "$kedb_error" --arg loop_error "$loop_error" '
+        --argjson loop "$loop" --argjson open_by_entry "$open_by_entry" --arg kedb_error "$kedb_error" --arg loop_error "$loop_error" \
+        --argjson stale_days "$KEDB_STALE_DAYS" --argjson uncovered_min "$KEDB_UNCOVERED_MIN_FIRES" '
         $counts + { window_days: $days, since: $since, predictions: $predictions,
             escalations_avoided: $avoided,
             wrong: ($wrong | map(. + {open_proposal: ($open_by_entry[.entry_id] // null)}) | sort_by(-.mispredictions, .entry_id)),
-            stale: $stale, loop: $loop, uncovered: $uncovered,
+            stale: $stale, stale_days: $stale_days, loop: $loop, uncovered: $uncovered, uncovered_min_fires: $uncovered_min,
             unavailable: { kedb: (if $kedb_error == "" then null else $kedb_error end), loop: (if $loop_error == "" then null else $loop_error end) } }')" || exit 1
 
     if (( json )); then
