@@ -31,6 +31,7 @@
 // and are never logged when they succeed.
 
 import { dedupeKey, type AlertDedupe } from "./alert-dedupe.js";
+import type { FiringState } from "./alert-firing-state.js";
 import { FLAP_HOLD_MS, isHoldable, type FlapHold } from "./alert-hold.js";
 import type { AlertTicketer, TicketOutcome } from "./alert-ticket.js";
 import type { LiveThread, ResolvedReplier } from "./resolved-reply.js";
@@ -65,6 +66,11 @@ export interface AlertmanagerPayload {
 
 export interface AlertDeliveryDeps {
   dedupe: AlertDedupe;
+  /**
+   * Told of every alert delivered, before any filter: copies and re-sends too, since they are the
+   * proof an alert still fires (alert-firing-state.ts). Never throws.
+   */
+  firingState: FiringState;
   /** Holds firing legacy alerts, and drops them if they resolve first. */
   flapHold: FlapHold;
   /** Answers a resolve in its escalation thread, when there is one. */
@@ -159,7 +165,12 @@ async function pushGroup(
 }
 
 export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDeliveryDeps): Promise<AlertDeliveryResult> {
-  const { dedupe, flapHold, resolvedReplier, push, remediate, ticketer, fixAlongside, log = (line: string) => console.error(line) } = deps;
+  const { dedupe, firingState, flapHold, resolvedReplier, push, remediate, ticketer, fixAlongside, log = (line: string) => console.error(line) } = deps;
+
+  // First, and whatever the filters decide: a dropped copy or resolve is still news about whether
+  // the alert fires. Written at once, so a restart cannot lose what a resolve just said.
+  for (const alert of payload.alerts) firingState.observe({ fingerprint: alert.fingerprint, status: alert.status ?? payload.status, startsAt: alert.startsAt });
+  firingState.flush();
 
   // Remediable alerts are handled in code and never reach the session. The Rundeck calls are
   // not awaited: Alertmanager needs no more than receipt, and a retry it made on a slow answer

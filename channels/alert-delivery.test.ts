@@ -11,6 +11,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAlertDedupe, DEDUPE_TTL_MS } from "./alert-dedupe.js";
+import { createFiringLookup, createFiringState } from "./alert-firing-state.js";
 import type { LiveThread, ResolvedReplier } from "./resolved-reply.js";
 import { createFlapHold, FLAP_HOLD_MS } from "./alert-hold.js";
 import { deliverAlerts, releaseHeldAlerts, type AlertmanagerAlert, type AlertmanagerPayload } from "./alert-delivery.js";
@@ -61,6 +62,7 @@ function harness(
     threads?: Record<string, LiveThread>;
     failReplies?: number;
     holdPath?: string;
+    firingPath?: string;
     deferStart?: boolean;
     /** What the ticketer answers; none by default. */
     ticket?: TicketOutcome;
@@ -104,8 +106,10 @@ function harness(
       replies.push({ thread, alert: a });
     },
   };
+  const firingState = createFiringState({ path: options.firingPath ?? join(mkdtempSync(join(tmpdir(), "sre-firing-")), "alert-firing.json"), now: () => clock, log: () => {} });
   const deps = {
     dedupe,
+    firingState,
     flapHold,
     resolvedReplier,
     push: async (sent: AlertmanagerAlert[] | AlertmanagerAlert, _status?: unknown, ticket?: TicketOutcome) => {
@@ -243,7 +247,7 @@ test("a restart does not re-push: a fresh dedupe on the same file drops the re-s
   const clock = Date.parse("2026-10-28T09:00:00Z");
   const pushedBefore: AlertmanagerAlert[] = [];
   const pushedAfter: AlertmanagerAlert[] = [];
-  const common = { remediate: () => {}, ticketer: NO_TICKETS, fixAlongside: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
+  const common = { firingState: { observe: () => {}, flush: () => {} }, remediate: () => {}, ticketer: NO_TICKETS, fixAlongside: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
 
   await deliverAlerts(payload([alert()], "am-s"), {
     ...common,
@@ -888,7 +892,7 @@ test("a restart while the issue is being filed does not turn the alert's retry i
   const clock = Date.parse("2026-10-28T09:00:00Z");
   let release: () => void = () => {};
   const slow: AlertTicketer = { ticketFor: () => new Promise((resolve) => (release = () => resolve(undefined))) };
-  const common = { remediate: () => {}, fixAlongside: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
+  const common = { firingState: { observe: () => {}, flush: () => {} }, remediate: () => {}, fixAlongside: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
   const pushedAfter: AlertmanagerAlert[] = [];
 
   const filing = deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-s"), { ...common, ticketer: slow, dedupe: createAlertDedupe({ path, now: () => clock }), push: async () => {} });
@@ -910,10 +914,26 @@ test("a restart while the issue is being filed does not turn the alert's retry i
 test("the claim is on disk once the push is done", async () => {
   const path = join(mkdtempSync(join(tmpdir(), "alert-delivery-")), "alert-dedupe.json");
   const clock = Date.parse("2026-10-28T09:00:00Z");
-  const common = { remediate: () => {}, fixAlongside: () => {}, ticketer: NO_TICKETS, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
+  const common = { firingState: { observe: () => {}, flush: () => {} }, remediate: () => {}, fixAlongside: () => {}, ticketer: NO_TICKETS, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
 
   await deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-s"), { ...common, dedupe: createAlertDedupe({ path, now: () => clock }), push: async () => {} });
   const again = await deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-s"), { ...common, dedupe: createAlertDedupe({ path, now: () => clock }), push: async () => {} });
 
   assert.equal(again.counts.duplicates, 1);
+});
+
+test("every delivery is told to the firing state: a firing, its dropped copy and its resolve", async () => {
+  const firingPath = join(mkdtempSync(join(tmpdir(), "alert-delivery-")), "alert-firing.json");
+  const h = harness({ firingPath });
+  const lookup = createFiringLookup({ path: firingPath, now: () => Date.parse("2026-10-28T09:30:00Z"), log: () => {} });
+
+  await h.deliver(payload([alert()], "am-s"));
+  h.advance(60_000);
+  const copy = await h.deliver(payload([alert()], "am-r"));
+  assert.equal(copy.counts.duplicates, 1);
+  assert.equal(lookup("a1b2c3d4e5f60718")?.status, "firing");
+  assert.equal(lookup("a1b2c3d4e5f60718")?.lastSeenAt, Date.parse("2026-10-28T09:01:00Z"), "the dropped copy still says it fires");
+
+  await h.deliver(payload([alert({ status: "resolved", endsAt: "2026-10-28T10:00:00Z" })], "am-s"));
+  assert.equal(lookup("a1b2c3d4e5f60718")?.status, "resolved", "a resolve nobody answers is still heard");
 });
