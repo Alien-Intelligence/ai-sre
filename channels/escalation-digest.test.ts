@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDailySlotDue, parseHourUtc } from "./daily-slot.js";
 import { buildEscalationDigest, createDigestClock, waitingEscalations } from "./escalation-digest.js";
+import type { AlertState, FiringLookup } from "./alert-firing-state.js";
 import type { Escalation } from "./escalation-store.js";
 
 const HOUR = 60 * 60 * 1000;
@@ -140,4 +141,64 @@ test("the failure count is kept with the clock across a restart, reset by a post
   writeFileSync(path, JSON.stringify({ lastPostedAt: NOW }), "utf8");
   assert.equal(createDigestClock(path).failures(), 0);
   assert.equal(createDigestClock(path).lastPostedAt(), NOW);
+});
+
+// -- Bug 192: a retired escalation whose alert still fires stays in front of a human ----------
+
+const firingAt = (lastSeenAt: number): AlertState => ({ fingerprint: "ed37c0a3bfd736d3", status: "firing", startsAtMs: NOW - 5 * 24 * HOUR, lastSeenAt });
+const resolvedState: AlertState = { fingerprint: "ed37c0a3bfd736d3", status: "resolved", startsAtMs: NOW - 5 * 24 * HOUR, lastSeenAt: NOW - HOUR };
+const lookupOf =
+  (state: AlertState | undefined): FiringLookup =>
+  () =>
+    state;
+
+/** The 2026-12-07 shape: an info escalation of a journey alert, retired by the 12-11 restart. */
+const JOURNEY = { alertFingerprint: "ed37c0a3bfd736d3", alertName: "Journey failing: contract.backend.account", severity: "info" as const, escalatedAt: NOW - 2 * 24 * HOUR, superseded: true };
+
+test("a retired escalation whose alert still fires is listed, flagged as still firing, with its age", () => {
+  const text = buildEscalationDigest([escalation(JOURNEY)], NOW, link, { firing: lookupOf(firingAt(NOW - 3 * HOUR)) });
+
+  assert.ok(text);
+  const item = text.split("\n").find((l) => l.startsWith("• ")) ?? "";
+  assert.match(item, /Journey failing: contract\.backend\.account/);
+  assert.match(item, /waiting 2 d/);
+  assert.match(item, /STILL FIRING\* \(last heard 3 h ago\)/);
+  assert.match(item, /retired from reminders/);
+});
+
+test("a retired escalation whose alert resolved, or is not known, is not listed", () => {
+  assert.equal(buildEscalationDigest([escalation(JOURNEY)], NOW, link, { firing: lookupOf(resolvedState) }), undefined);
+  assert.equal(buildEscalationDigest([escalation(JOURNEY)], NOW, link, { firing: lookupOf(undefined) }), undefined);
+  assert.equal(buildEscalationDigest([escalation(JOURNEY)], NOW, link), undefined);
+});
+
+test("an acknowledged escalation is not listed, still firing or not", () => {
+  const acked = escalation({ ...JOURNEY, acknowledged: true });
+  assert.equal(buildEscalationDigest([acked], NOW, link, { firing: lookupOf(firingAt(NOW - HOUR)) }), undefined);
+  assert.equal(buildEscalationDigest([escalation({ ...JOURNEY, superseded: false, acknowledged: true })], NOW, link, { firing: lookupOf(firingAt(NOW - HOUR)) }), undefined);
+});
+
+test("a live escalation is flagged when its alert fires, and left out once the alert resolved", () => {
+  const live = escalation({ ...JOURNEY, superseded: false });
+  const firing = buildEscalationDigest([live], NOW, link, { firing: lookupOf(firingAt(NOW - HOUR)) }) ?? "";
+  assert.match(firing, /STILL FIRING\* \(last heard 1 h ago\)/);
+  assert.doesNotMatch(firing, /retired from reminders/);
+
+  assert.equal(buildEscalationDigest([live], NOW, link, { firing: lookupOf(resolvedState) }), undefined, "nothing left for a human to do");
+  assert.match(buildEscalationDigest([live], NOW, link, { firing: lookupOf(undefined) }) ?? "", /waiting 2 d/, "unknown is not resolved: listed as before");
+});
+
+test("a Trivy escalation stays out even when its fingerprint fires", () => {
+  const trivy = escalation({ ...JOURNEY, alertFingerprint: "trivy-secret-1" });
+  assert.deepEqual(waitingEscalations([trivy], lookupOf(firingAt(NOW - HOUR))), []);
+});
+
+test("a new firing after the retirement has its own record, and the retired one is not listed twice", () => {
+  // The escalate tool replaces the record of a fingerprint (escalator.ts), keeping the old thread in earlierThreadTs
+  const fresh = escalation({ ...JOURNEY, superseded: false, escalatedAt: NOW - HOUR, slackThreadTs: "1790000099.000100", earlierThreadTs: ["1790000001.000100"] });
+  const text = buildEscalationDigest([fresh], NOW, link, { firing: lookupOf(firingAt(NOW - HOUR)) }) ?? "";
+
+  assert.equal(text.split("\n").filter((l) => l.startsWith("• ")).length, 1);
+  assert.match(text, /waiting 1 h/);
+  assert.match(text, /p1790000099000100/);
 });

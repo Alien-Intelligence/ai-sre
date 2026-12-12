@@ -9,6 +9,7 @@
 
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import type { FiringLookup } from "./alert-firing-state.js";
 import { isTrivyEscalation } from "./escalation-policy.js";
 import { compareSeverity, type Escalation } from "./escalation-store.js";
 import { escapeSlackText } from "./slack-text.js";
@@ -16,10 +17,20 @@ import { escapeSlackText } from "./slack-text.js";
 /** At most this many escalations are listed; the rest are counted. */
 const DIGEST_LISTED = 20;
 
-/** Live, unacknowledged escalations, in the order the digest lists them. */
-export function waitingEscalations(escalations: Iterable<Escalation>): Escalation[] {
+/**
+ * Unacknowledged escalations, in the order the digest lists them: the live ones, and the retired
+ * ones whose alert still fires (a retirement says nothing about the alert; 2026-12-07). An alert
+ * known to have resolved needs no human any more. One not known at all is not "resolved": a live
+ * escalation is listed as before and a retired one is not.
+ */
+export function waitingEscalations(escalations: Iterable<Escalation>, firing?: FiringLookup): Escalation[] {
   return [...escalations]
-    .filter((e) => !e.acknowledged && !e.superseded && !isTrivyEscalation(e.alertFingerprint))
+    .filter((e) => {
+      if (e.acknowledged || isTrivyEscalation(e.alertFingerprint)) return false;
+      const state = firing?.(e.alertFingerprint);
+      if (state?.status === "resolved") return false;
+      return !e.superseded || state?.status === "firing";
+    })
     .sort((a, b) => compareSeverity(b.severity, a.severity) || a.escalatedAt - b.escalatedAt);
 }
 
@@ -37,9 +48,11 @@ const EMOJI = { critical: ":rotating_light:", warning: ":warning:", info: ":info
 export function buildEscalationDigest(
   escalations: Iterable<Escalation>,
   now: number,
-  threadLink: (channel: string, ts: string) => string
+  threadLink: (channel: string, ts: string) => string,
+  options: { firing?: FiringLookup } = {}
 ): string | undefined {
-  const waiting = waitingEscalations(escalations);
+  const { firing } = options;
+  const waiting = waitingEscalations(escalations, firing);
   if (waiting.length === 0) return undefined;
 
   const lines = [
@@ -50,9 +63,12 @@ export function buildEscalationDigest(
   ];
   for (const e of waiting.slice(0, DIGEST_LISTED)) {
     const thread = e.slackChannel !== undefined && e.slackThreadTs !== undefined ? ` <${threadLink(e.slackChannel, e.slackThreadTs)}|thread>` : "";
+    const state = firing?.(e.alertFingerprint);
+    const stillFiring = state?.status === "firing" ? `, *STILL FIRING* (last heard ${age(now - state.lastSeenAt)} ago)` : "";
+    const retired = e.superseded ? ", retired from reminders unanswered" : "";
     lines.push(
       `• ${EMOJI[e.severity]} *${escapeSlackText(e.alertName)}* [${escapeSlackText(e.environment.toUpperCase())}] ${e.severity}, ` +
-        `waiting ${age(now - e.escalatedAt)}${thread}`
+        `waiting ${age(now - e.escalatedAt)}${stillFiring}${retired}${thread}`
     );
   }
   if (waiting.length > DIGEST_LISTED) lines.push(`• … and ${waiting.length - DIGEST_LISTED} more`);

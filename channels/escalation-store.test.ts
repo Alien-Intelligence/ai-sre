@@ -261,3 +261,43 @@ test("a reply acknowledges the escalation posted in its thread and the one that 
   assert.deepEqual(escalationsForThread(escalations, "1790000003.000100"), [other]);
   assert.deepEqual(escalationsForThread(escalations, "1790000009.000100"), []);
 });
+
+test("an escalation older than the max age is kept when its alert still fires, and only then", () => {
+  // 2026-12-07: the alert fired for days; its escalation must not age out of the file while it does
+  const path = scratchPath();
+  const now = 1_790_056_749_000;
+  const week = 7 * 24 * 60 * 60 * 1000;
+  const store = createEscalationStore({
+    path,
+    maxAgeMs: week,
+    now: () => now,
+    keepOlder: ({ alertFingerprint, acknowledged }) => alertFingerprint === "still-firing" && !acknowledged,
+  });
+  store.save(
+    new Map([
+      ["still-firing", escalation({ alertFingerprint: "still-firing", escalatedAt: now - 8 * 24 * 60 * 60 * 1000, superseded: true })],
+      ["still-firing-acked", escalation({ alertFingerprint: "still-firing-acked", escalatedAt: now - 8 * 24 * 60 * 60 * 1000 })],
+      ["gone-quiet", escalation({ alertFingerprint: "gone-quiet", escalatedAt: now - 8 * 24 * 60 * 60 * 1000 })],
+    ])
+  );
+
+  assert.deepEqual([...store.load().keys()], ["still-firing"]);
+  assert.equal(createEscalationStore({ path, maxAgeMs: week, now: () => now }).load().size, 0, "without the predicate the age limit is as before");
+
+  rmSync(path, { force: true });
+});
+
+test("a superseded escalation is still on disk, still superseded, after the restart that retired it", () => {
+  const path = scratchPath();
+  const now = 1_790_100_000_000;
+  const store = createEscalationStore({ path, now: () => now });
+  const escalations = new Map([["old", escalation({ alertFingerprint: "old", severity: "info", escalatedAt: now - SUPERSEDE_AFTER_MS - 1 })]]);
+  supersedeOlderThan(escalations, now, SUPERSEDE_AFTER_MS);
+  store.save(escalations);
+
+  const restored = store.load().get("old");
+  assert.equal(restored?.superseded, true);
+  assert.equal(restored?.acknowledged, false);
+
+  rmSync(path, { force: true });
+});

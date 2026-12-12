@@ -47,6 +47,7 @@ import {
 } from "./escalation-store.js";
 import { createEscalator, parseEscalateArgs, type EscalateOutcome } from "./escalator.js";
 import { dueNag, type NagSettings } from "./escalation-nag.js";
+import { createFiringLookup } from "./alert-firing-state.js";
 import { buildEscalationDigest, createDigestClock } from "./escalation-digest.js";
 import { isDailySlotDue, parseHourUtc } from "./daily-slot.js";
 import { createKedbDigest, fetchKedbStats, KEDB_DIGEST_DAYS, kedbDigestPaths } from "./kedb-digest.js";
@@ -238,8 +239,13 @@ const NAG_SETTINGS: NagSettings = {
 // Persisted: an unacknowledged alert must keep nagging across the nightly restart, and
 // nothing outside this process knows it is still waiting.
 
+// What signoz-webhook.ts last heard of each alert (alert-firing-state.ts). A retired or old escalation
+// whose alert still fires is kept and listed in the digest, never dropped.
+const firingLookup = createFiringLookup({ path: join(DATA_DIR, "alert-firing.json") });
+
 const escalationStore = createEscalationStore({
   path: join(DATA_DIR, "slack-escalations.json"),
+  keepOlder: ({ alertFingerprint, acknowledged }) => !acknowledged && firingLookup(alertFingerprint)?.status === "firing",
 });
 
 const activeEscalations = escalationStore.load();
@@ -1318,7 +1324,7 @@ let nextDigestAttemptAt = 0;
 async function postEscalationDigest(now: number): Promise<void> {
   if (now < nextDigestAttemptAt || !isDailySlotDue(digestClock.lastPostedAt(), now, ESCALATION_DIGEST_HOUR_UTC)) return;
 
-  const text = buildEscalationDigest(activeEscalations.values(), now, threadLink);
+  const text = buildEscalationDigest(activeEscalations.values(), now, threadLink, { firing: firingLookup });
   if (text === undefined) {
     digestClock.markPosted(now);
     console.error("[slack-sre] escalation digest: nothing waiting, nothing posted");
