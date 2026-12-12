@@ -47,7 +47,9 @@ import {
 } from "./escalation-store.js";
 import { createEscalator, parseEscalateArgs, type EscalateOutcome } from "./escalator.js";
 import { dueNag, type NagSettings } from "./escalation-nag.js";
-import { buildEscalationDigest, createDigestClock } from "./escalation-digest.js";
+import { loadFiringSnapshot } from "./alert-firing-state.js";
+import { buildEscalationDigest, createDigestClock, type UnrecordedReport } from "./escalation-digest.js";
+import { sweepUnrecorded } from "./unrecorded-alerts.js";
 import { isDailySlotDue, parseHourUtc } from "./daily-slot.js";
 import { createKedbDigest, fetchKedbStats, KEDB_DIGEST_DAYS, kedbDigestPaths } from "./kedb-digest.js";
 import { startGuardedInterval } from "./guarded-interval.js";
@@ -238,8 +240,15 @@ const NAG_SETTINGS: NagSettings = {
 // Persisted: an unacknowledged alert must keep nagging across the nightly restart, and
 // nothing outside this process knows it is still waiting.
 
+// What signoz-webhook.ts last heard of each alert (alert-firing-state.ts), read as a snapshot (once per
+// startup, once per digest). A retired or old escalation whose alert still fires is kept and listed in
+// the digest, never dropped.
+const FIRING_STATE_PATH = join(DATA_DIR, "alert-firing.json");
+const startupFiring = loadFiringSnapshot({ path: FIRING_STATE_PATH });
+
 const escalationStore = createEscalationStore({
   path: join(DATA_DIR, "slack-escalations.json"),
+  keepOlder: ({ alertFingerprint, acknowledged }) => !acknowledged && startupFiring(alertFingerprint)?.status === "firing",
 });
 
 const activeEscalations = escalationStore.load();
@@ -1310,15 +1319,35 @@ async function nagSweep(): Promise<void> {
 
 // A digest Slack refused is retried with backoff. One whose outcome is unknown counts as
 // posted: it pages no one, and posting it twice is worse than once late.
+// The payload store keeps a firing for 7 days (ALERT_PAYLOAD_RETENTION_MS), so a sweep can see no further back
+const UNRECORDED_WINDOW_DAYS = 7;
 const DIGEST_RETRY_MIN_MS = MINUTE_MS;
 const DIGEST_RETRY_MAX_MS = HOUR_MS;
 let digestFailures = 0;
 let nextDigestAttemptAt = 0;
 
+// Alerts the channel pushed and the session never logged (unrecorded-alerts.ts): the 2026-12-07 alert had no
+// incident row for days. A sweep that cannot run is said in the digest, never taken for a clean one.
+async function findUnrecordedAlerts(now: number): Promise<UnrecordedReport> {
+  try {
+    return await sweepUnrecorded({
+      scriptPath: KEDB_DIGEST_PATHS.scriptPath,
+      dbPath: KEDB_DIGEST_PATHS.dbPath,
+      payloadsDir: join(DATA_DIR, "alert-payloads"),
+      days: UNRECORDED_WINDOW_DAYS,
+      now,
+    });
+  } catch (err) {
+    const error = err instanceof Error ? err.message : String(err);
+    console.error(`[slack-sre] unrecorded alert sweep failed: ${error}`);
+    return { error };
+  }
+}
+
 async function postEscalationDigest(now: number): Promise<void> {
   if (now < nextDigestAttemptAt || !isDailySlotDue(digestClock.lastPostedAt(), now, ESCALATION_DIGEST_HOUR_UTC)) return;
 
-  const text = buildEscalationDigest(activeEscalations.values(), now, threadLink);
+  const text = buildEscalationDigest(activeEscalations.values(), now, threadLink, { firing: loadFiringSnapshot({ path: FIRING_STATE_PATH }), unrecorded: await findUnrecordedAlerts(now) });
   if (text === undefined) {
     digestClock.markPosted(now);
     console.error("[slack-sre] escalation digest: nothing waiting, nothing posted");

@@ -14,6 +14,7 @@
 #   ./scripts/incidents.sh resolve --id 42 --resolution "MR reverted"
 #   ./scripts/incidents.sh correct --id 42 --verdict noise --by Leo
 #   ./scripts/incidents.sh kedb-stats [--days 7] [--json]
+#   ./scripts/incidents.sh logged [--days 7]    (JSON: every row's fingerprint, alert name and time; read-only)
 
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -216,8 +217,8 @@ sql_run() {
 CMD="${1:-help}"
 shift || true
 
-# Ensure DB exists. kedb-stats is read-only: it neither creates nor migrates the database.
-if [ "$CMD" != "kedb-stats" ]; then
+# Ensure DB exists. kedb-stats and logged are read-only: they neither create nor migrate the database.
+if [ "$CMD" != "kedb-stats" ] && [ "$CMD" != "logged" ]; then
     mkdir -p "$(dirname "$DB")"
     if [ ! -f "$DB" ]; then
         sqlite3 "$DB" < "$SCRIPT_DIR/incidents-db-init.sql"
@@ -243,7 +244,7 @@ ensure_kedb_columns() {
         fi
     done
 }
-if [ "$CMD" != "kedb-stats" ]; then
+if [ "$CMD" != "kedb-stats" ] && [ "$CMD" != "logged" ]; then
     ensure_kedb_columns || exit 1
 fi
 
@@ -972,6 +973,22 @@ case "$CMD" in
         kedb_stats "$@"
         ;;
 
+    logged)
+        # What the channel's sweep for accepted-but-unrecorded alerts compares its pushes with
+        # (channels/unrecorded-alerts.ts): one JSON array, oldest first.
+        DAYS=7
+        if [ "${1:-}" = "--days" ]; then
+            if [[ $# -lt 2 ]]; then echo "Invalid --days: a value is required" >&2; exit 1; fi
+            DAYS="$2"
+        fi
+        DAYS="$(sql_int --days "$DAYS")" || exit 1
+        if [ ! -f "$DB" ]; then
+            echo "No incidents database at $DB; logged reads it and never creates it" >&2
+            exit 1
+        fi
+        sql_run -readonly <<< "SELECT COALESCE(json_group_array(json_object('fingerprint', COALESCE(fingerprint, ''), 'alert_name', alert_name, 'created_at', created_at)), '[]') FROM (SELECT fingerprint, alert_name, created_at FROM incidents WHERE status = 'firing' AND created_at > strftime('${SQL_TS_FORMAT}', 'now', '-${DAYS} days') ORDER BY created_at);"
+        ;;
+
     help|*)
         echo "SRE Agent Incident Memory"
         echo ""
@@ -986,6 +1003,7 @@ case "$CMD" in
         echo "  timeline   Full investigation timeline (--fp)"
         echo "  resolve    Mark escalation resolved (--id, --resolution)"
         echo "  correct    Record an operator's verdict (--id, --verdict, --by)"
+        echo "  logged     Every firing row's fingerprint, alert name and time as JSON ([--days 7]); read-only"
         echo "  kedb-stats KEDB match rate, precision, escalations avoided, loop health ([--days 7], [--json]); read-only"
         echo ""
         echo "log also takes the KEDB fields from the alert's meta: --kedb-id, --kedb-rev,"

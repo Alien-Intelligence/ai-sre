@@ -44,6 +44,7 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { createAlertDedupe } from "./alert-dedupe.js";
 import { deliverAlerts, releaseHeldAlerts, type AlertmanagerAlert, type AlertmanagerPayload } from "./alert-delivery.js";
+import { createFiringState } from "./alert-firing-state.js";
 import { createFlapHold } from "./alert-hold.js";
 import { composeGroupEvent } from "./alert-format.js";
 import { createEscalationStore } from "./escalation-store.js";
@@ -131,6 +132,8 @@ const alertTicketer = createAlertTicketer({
 
 // Held keys persist: the nightly restart must not re-push every still-firing alert
 const alertDedupe = createAlertDedupe({ path: join(DATA_DIR, "alert-dedupe.json") });
+// Which alerts still fire, for slack-sre.ts's daily digest (alert-firing-state.ts): this channel writes it, that one reads it
+const firingState = createFiringState({ path: join(DATA_DIR, "alert-firing.json") });
 
 // Resolved alerts are answered in their escalation thread (resolved-reply.ts): the escalations are
 // the file slack-sre.ts writes, and the post is the same bot's. Without the token the channel still
@@ -289,7 +292,7 @@ async function pushToSession(alerts: AlertmanagerAlert[], groupStatus: Alertmana
 // Legacy alerts wait before they reach the session (alert-hold.ts). Started once the session
 // connection is up, since a batch that came due during a restart is released at once.
 const flapHold = createFlapHold({ path: join(DATA_DIR, "alert-held.json") });
-flapHold.start((alerts, groupStatus) => releaseHeldAlerts(alerts, groupStatus, { dedupe: alertDedupe, push: pushToSession }));
+flapHold.start((alerts, groupStatus) => releaseHeldAlerts(alerts, groupStatus, { dedupe: alertDedupe, firingState, push: pushToSession }));
 
 // -- HTTP helpers for Node.js -------------------------------------------------
 
@@ -355,6 +358,7 @@ const httpServer = createServer(async (req, res) => {
 
   const { httpStatus, counts } = await deliverAlerts(payload, {
     dedupe: alertDedupe,
+    firingState,
     flapHold,
     resolvedReplier,
     // handle() never rejects; the catch is the last line of defence

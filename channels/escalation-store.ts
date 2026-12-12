@@ -68,6 +68,11 @@ export interface EscalationStoreOptions {
   maxAgeMs?: number;
   /** Injectable clock, so staleness is testable without waiting. */
   now?: () => number;
+  /**
+   * An escalation past maxAgeMs is still kept when this says so: the alert behind it still fires
+   * (alert-firing-state.ts), and dropping its record would hide it from the daily digest.
+   */
+  keepOlder?: (escalation: Pick<Escalation, "alertFingerprint" | "acknowledged">) => boolean;
 }
 
 export interface EscalationStore {
@@ -144,7 +149,7 @@ export function supersedeOlderThan(escalations: Map<string, Escalation>, now: nu
 export function createEscalationStore(
   options: EscalationStoreOptions
 ): EscalationStore {
-  const { path, maxAgeMs = DEFAULT_MAX_AGE_MS, now = Date.now } = options;
+  const { path, maxAgeMs = DEFAULT_MAX_AGE_MS, now = Date.now, keepOlder } = options;
   const tempPath = `${path}.tmp`;
 
   return {
@@ -193,7 +198,7 @@ export function createEscalationStore(
           dropped++;
           continue;
         }
-        if (entry.escalatedAt < cutoff) {
+        if (entry.escalatedAt < cutoff && !(keepOlder?.(entry) ?? false)) {
           dropped++;
           continue;
         }

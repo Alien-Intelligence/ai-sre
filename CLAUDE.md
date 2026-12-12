@@ -397,7 +397,12 @@ alerts never called `escalate` at all. These rules exist so that cannot happen a
 What the operators see after that: critical escalations nag in their thread every 10 min (prod;
 hourly in dev and staging), every 3rd prod nag broadcast to the channel. Warnings and info are
 never nagged in-thread; one top-level digest a day (07:00 UTC, no mention) lists everything still
-unacknowledged. At startup, escalations older than 24 h are retired (superseded).
+unacknowledged. At startup, escalations older than 24 h are retired (superseded); a retired one whose
+alert still fires (the channel's `data/alert-firing.json`: a firing with no resolve after it) stays in the
+digest, flagged STILL FIRING, until it resolves or someone answers. The digest also lists alerts you were
+pushed and never logged with `incidents.sh log` (no incident row after the push): log every alert you
+receive, including the ones you judge noise. A firing of an alert already firing, with a moved startsAt and
+no resolve in between, is the same alert and is not pushed again.
 
 ### How messages reach you
 
