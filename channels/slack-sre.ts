@@ -47,7 +47,7 @@ import {
 } from "./escalation-store.js";
 import { createEscalator, parseEscalateArgs, type EscalateOutcome } from "./escalator.js";
 import { dueNag, type NagSettings } from "./escalation-nag.js";
-import { createFiringLookup } from "./alert-firing-state.js";
+import { loadFiringSnapshot } from "./alert-firing-state.js";
 import { buildEscalationDigest, createDigestClock, type UnrecordedReport } from "./escalation-digest.js";
 import { sweepUnrecorded } from "./unrecorded-alerts.js";
 import { isDailySlotDue, parseHourUtc } from "./daily-slot.js";
@@ -240,13 +240,15 @@ const NAG_SETTINGS: NagSettings = {
 // Persisted: an unacknowledged alert must keep nagging across the nightly restart, and
 // nothing outside this process knows it is still waiting.
 
-// What signoz-webhook.ts last heard of each alert (alert-firing-state.ts). A retired or old escalation
-// whose alert still fires is kept and listed in the digest, never dropped.
-const firingLookup = createFiringLookup({ path: join(DATA_DIR, "alert-firing.json") });
+// What signoz-webhook.ts last heard of each alert (alert-firing-state.ts), read as a snapshot (once per
+// startup, once per digest). A retired or old escalation whose alert still fires is kept and listed in
+// the digest, never dropped.
+const FIRING_STATE_PATH = join(DATA_DIR, "alert-firing.json");
+const startupFiring = loadFiringSnapshot({ path: FIRING_STATE_PATH });
 
 const escalationStore = createEscalationStore({
   path: join(DATA_DIR, "slack-escalations.json"),
-  keepOlder: ({ alertFingerprint, acknowledged }) => !acknowledged && firingLookup(alertFingerprint)?.status === "firing",
+  keepOlder: ({ alertFingerprint, acknowledged }) => !acknowledged && startupFiring(alertFingerprint)?.status === "firing",
 });
 
 const activeEscalations = escalationStore.load();
@@ -1347,7 +1349,7 @@ async function findUnrecordedAlerts(now: number): Promise<UnrecordedReport> {
 async function postEscalationDigest(now: number): Promise<void> {
   if (now < nextDigestAttemptAt || !isDailySlotDue(digestClock.lastPostedAt(), now, ESCALATION_DIGEST_HOUR_UTC)) return;
 
-  const text = buildEscalationDigest(activeEscalations.values(), now, threadLink, { firing: firingLookup, unrecorded: await findUnrecordedAlerts(now) });
+  const text = buildEscalationDigest(activeEscalations.values(), now, threadLink, { firing: loadFiringSnapshot({ path: FIRING_STATE_PATH }), unrecorded: await findUnrecordedAlerts(now) });
   if (text === undefined) {
     digestClock.markPosted(now);
     console.error("[slack-sre] escalation digest: nothing waiting, nothing posted");

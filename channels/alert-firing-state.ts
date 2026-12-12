@@ -24,7 +24,7 @@
 // while it fired, or it was never delivered) is simply unknown, and the callers keep today's
 // behaviour for it. The file learns it at the next re-send.
 
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 import { DEDUPE_TTL_MS } from "./alert-dedupe.js";
 
@@ -33,6 +33,30 @@ import { DEDUPE_TTL_MS } from "./alert-dedupe.js";
  * cannot keep an alert "firing" forever. Same bound as the dedupe keys and the payload store.
  */
 export const FIRING_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * How long an alert may go unheard and still be "the same alert" when its startsAt moved. Every
+ * route that delivers to the bot re-sends a still-firing alert every repeat_interval, so a firing
+ * alert is heard again within the longest of them. From sentinel's generated/alertmanager/
+ * am-s.yml and am-r.yml (origin/dev, 2026-12-12), the routes to the sre_agent receiver repeat
+ * every 24 h (23 routes, the ticket and journey classes among them), 4 h (4), 1 h (1), and the
+ * Alertmanager default of 4 h where none is set; SigNoz Cloud's own route is no longer than that default.
+ * So 24 h, plus 2 h for a late or missed re-send and the two Alertmanagers' skew.
+ *
+ * One constant, not each route's own interval: the payload names no route, only the receiver, so
+ * the bot would have to re-implement Alertmanager's matching over a file it does not own. The
+ * price of the wide window on a 1 h route is small and bounded: a resolve that was lost, followed
+ * by a new episode inside 26 h of the last re-send, is taken for the same alert. Beyond it a
+ * lost resolve can no longer hide a real new incident, which the 7-day run bound did.
+ */
+export const CONTINUITY_MS = 26 * 60 * 60 * 1000;
+
+/**
+ * How long an alert must have stayed resolved before a human is told it needs nothing. A resolve
+ * can be spurious (the relay's, bug 193), and the firing it wrongly ended is re-sent within
+ * CONTINUITY_MS: past that, the resolve was real.
+ */
+export const RESOLVED_QUIET_MS = CONTINUITY_MS;
 
 export interface AlertState {
   fingerprint: string;
@@ -50,6 +74,8 @@ export interface AlertState {
   accepted: boolean;
   /** Heard last, ms since epoch: refreshed by every copy and re-send. */
   lastSeenAt: number;
+  /** When the resolve that ended the run was first heard; absent while it fires. */
+  resolvedAt?: number;
 }
 
 /** What `observe` needs of an Alertmanager alert. */
@@ -103,7 +129,8 @@ function isAlertState(value: unknown): value is AlertState {
     typeof candidate.runBeganAt === "number" &&
     Number.isFinite(candidate.runBeganAt) &&
     typeof candidate.lastSeenAt === "number" &&
-    Number.isFinite(candidate.lastSeenAt)
+    Number.isFinite(candidate.lastSeenAt) &&
+    (candidate.resolvedAt === undefined || (typeof candidate.resolvedAt === "number" && Number.isFinite(candidate.resolvedAt)))
   );
 }
 
@@ -137,10 +164,14 @@ function readStates(path: string, now: number, ttlMs: number, log: (line: string
   return states;
 }
 
-/** The reader slack-sre.ts uses: the file is read afresh at each call to the returned lookup. */
-export function createFiringLookup(options: FiringStateOptions): FiringLookup {
+/**
+ * The reader slack-sre.ts uses: the file is read once, now, and the lookup answers from that
+ * snapshot, so one digest sees one consistent state and a corrupt file is logged once.
+ */
+export function loadFiringSnapshot(options: FiringStateOptions): FiringLookup {
   const { path, ttlMs = FIRING_STATE_TTL_MS, now = Date.now, log = (line: string) => console.error(line) } = options;
-  return (fingerprint) => readStates(path, now(), ttlMs, log).get(fingerprint);
+  const states = readStates(path, now(), ttlMs, log);
+  return (fingerprint) => states.get(fingerprint);
 }
 
 /** The alert's key and episode start, or undefined when it cannot be tracked. */
@@ -173,6 +204,8 @@ export function createFiringState(options: FiringStateOptions): FiringState {
       if (key === undefined || key.status !== "firing") return undefined;
       const known = states.get(key.fingerprint);
       if (known === undefined || known.status !== "firing" || !known.accepted || key.startsAtMs < known.runStartsAtMs) return undefined;
+      // Heard firing recently, or a lost resolve could hide a real new incident behind a moved startsAt
+      if (now() - known.lastSeenAt >= CONTINUITY_MS) return undefined;
       const ageMs = now() - known.runBeganAt;
       return ageMs < DEDUPE_TTL_MS ? { ageMs, startsAtMoved: key.startsAtMs !== known.startsAtMs } : undefined;
     },
@@ -197,7 +230,11 @@ export function createFiringState(options: FiringStateOptions): FiringState {
       } else if (status === "resolved") {
         // Only a resolve of this run (or a later one) ends it: a late copy of an earlier episode's resolve does not
         if (startsAtMs < known.runStartsAtMs) return;
-        states.set(fingerprint, { ...known, status, startsAtMs, lastSeenAt: at });
+        states.set(fingerprint, { ...known, status, startsAtMs, lastSeenAt: at, resolvedAt: known.status === "resolved" ? (known.resolvedAt ?? at) : at });
+      } else if (known.status === "firing" && at - known.lastSeenAt >= CONTINUITY_MS) {
+        // Unheard for longer than any re-send takes: its resolve was lost, and this is a new run
+        if (startsAtMs < known.runStartsAtMs) return;
+        states.set(fingerprint, { fingerprint, status, startsAtMs, runStartsAtMs: startsAtMs, runBeganAt: at, accepted: false, lastSeenAt: at });
       } else if (known.status === "firing") {
         if (startsAtMs < known.runStartsAtMs) return; // a late copy of an earlier episode
         // The same run: a re-send, or SigNoz moved startsAt forward without a resolve
@@ -221,7 +258,14 @@ export function createFiringState(options: FiringStateOptions): FiringState {
       const tempPath = `${path}.tmp`;
       try {
         mkdirSync(dirname(path), { recursive: true });
-        writeFileSync(tempPath, JSON.stringify([...states.values()]), "utf8");
+        // fsync before the rename: a power cut must not leave a renamed, empty file
+        const fd = openSync(tempPath, "w");
+        try {
+          writeSync(fd, JSON.stringify([...states.values()]));
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
         renameSync(tempPath, path);
         dirty = false;
       } catch (err) {

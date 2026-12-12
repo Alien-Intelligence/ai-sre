@@ -11,7 +11,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAlertDedupe, DEDUPE_TTL_MS } from "./alert-dedupe.js";
-import { createFiringLookup, createFiringState } from "./alert-firing-state.js";
+import { createFiringState, loadFiringSnapshot } from "./alert-firing-state.js";
 import type { LiveThread, ResolvedReplier } from "./resolved-reply.js";
 import { createFlapHold, FLAP_HOLD_MS } from "./alert-hold.js";
 import { deliverAlerts, releaseHeldAlerts, type AlertmanagerAlert, type AlertmanagerPayload } from "./alert-delivery.js";
@@ -925,7 +925,7 @@ test("the claim is on disk once the push is done", async () => {
 test("every delivery is told to the firing state: a firing, its dropped copy and its resolve", async () => {
   const firingPath = join(mkdtempSync(join(tmpdir(), "alert-delivery-")), "alert-firing.json");
   const h = harness({ firingPath });
-  const lookup = createFiringLookup({ path: firingPath, now: () => Date.parse("2026-10-28T09:30:00Z"), log: () => {} });
+  const lookup = (fingerprint: string) => loadFiringSnapshot({ path: firingPath, now: () => Date.parse("2026-10-28T09:30:00Z"), log: () => {} })(fingerprint);
 
   await h.deliver(payload([alert()], "am-s"));
   h.advance(60_000);
@@ -1006,11 +1006,46 @@ test("a firing whose push failed is not 'already delivered': the reset or the ot
 
 test("a run older than the dedupe TTL is pushed once more, as the dedupe's own bound says", async () => {
   const h = harness();
+  const DAY = 24 * 60 * 60_000;
   await h.deliver(payload([alert()], "am-s"));
-  h.advance(DEDUPE_TTL_MS - 60_000);
+  for (let day = 1; day < 7; day++) {
+    h.advance(DAY); // re-sent every 24 h, so the alert is always heard
+    await h.deliver(payload([alert()], "am-s"));
+  }
+  h.advance(DAY - 60_000);
   await h.deliver(payload([alert({ startsAt: RESET_STARTS_AT })], "am-s"));
   assert.equal(h.pushed.length, 1, "just inside the bound");
   h.advance(2 * 60_000);
   await h.deliver(payload([alert({ startsAt: "2026-11-04T09:00:00.123456789Z" })], "am-s"));
+  assert.equal(h.pushed.length, 2);
+});
+
+// -- Pass 2: a lost resolve must not hide a real new incident -----------------------------------
+
+test("the resolve was lost: a new episode three days after the last re-send is a new alert, pushed", async () => {
+  const h = harness();
+  const DAY = 24 * 60 * 60_000;
+
+  await h.deliver(payload([alert()], "am-s"));
+  h.advance(4 * 60 * 60_000);
+  await h.deliver(payload([alert()], "am-s")); // the last re-send; the resolve after it never arrives
+  h.advance(3 * DAY);
+  const next = await h.deliver(payload([alert({ startsAt: "2026-10-31T13:00:00.987654321Z" })], "am-s"));
+
+  assert.equal(next.counts.duplicates, 0);
+  assert.equal(h.pushed.length, 2, "no push would mean no incident, no escalation and nothing in the sweep");
+});
+
+test("a moved startsAt just inside the longest repeat_interval plus margin is the same alert, one past it is not", async () => {
+  const h = harness();
+  const HOUR = 60 * 60_000;
+
+  await h.deliver(payload([alert()], "am-s"));
+  h.advance(25 * HOUR); // a 24 h route's re-send, an hour late
+  await h.deliver(payload([alert({ startsAt: "2026-10-28T08:52:45.123456789Z" })], "am-s"));
+  assert.equal(h.pushed.length, 1);
+
+  h.advance(26 * HOUR + 1);
+  await h.deliver(payload([alert({ startsAt: "2026-10-29T12:00:00.123456789Z" })], "am-s"));
   assert.equal(h.pushed.length, 2);
 });

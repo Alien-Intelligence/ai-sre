@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createFiringLookup, createFiringState, FIRING_STATE_TTL_MS } from "./alert-firing-state.js";
+import { createFiringState, loadFiringSnapshot, FIRING_STATE_TTL_MS } from "./alert-firing-state.js";
 
 const HOUR = 60 * 60 * 1000;
 const T0 = Date.parse("2026-12-07T17:58:00Z");
@@ -24,7 +24,7 @@ function setup() {
   return {
     state: createFiringState(options),
     /** What slack-sre.ts reads: the file, in another process. */
-    lookup: createFiringLookup(options),
+    lookup: (fingerprint: string) => loadFiringSnapshot(options)(fingerprint),
     reopen: () => createFiringState(options),
     advance: (ms: number) => {
       clock += ms;
@@ -101,7 +101,32 @@ test("an unreadable file means nothing is known to fire, and says so", () => {
   const path = join(dir, "alert-firing.json");
   const logs: string[] = [];
   createFiringState({ path, log: () => {} }); // creates nothing yet
-  const lookup = createFiringLookup({ path: dir, log: (line) => logs.push(line) }); // a directory, not a file
+  const lookup = loadFiringSnapshot({ path: dir, log: (line) => logs.push(line) }); // a directory, not a file
   assert.equal(lookup(FP), undefined);
+  assert.equal(lookup("another"), undefined);
+  assert.equal(logs.length, 1, "a snapshot reads the file once, so a broken one is logged once");
   assert.match(logs.join("\n"), /could not read/);
+});
+
+test("a resolved state remembers when its resolve was first heard, not when it was last repeated", () => {
+  const h = setup();
+  h.state.observe({ fingerprint: FP, status: "firing", startsAt: EPISODE_1 });
+  h.advance(HOUR);
+  h.state.observe({ fingerprint: FP, status: "resolved", startsAt: EPISODE_1 });
+  h.advance(2 * HOUR);
+  h.state.observe({ fingerprint: FP, status: "resolved", startsAt: EPISODE_1 });
+  h.state.flush();
+
+  assert.equal(h.lookup(FP)?.resolvedAt, T0 + HOUR);
+  assert.equal(h.lookup(FP)?.lastSeenAt, T0 + 3 * HOUR);
+});
+
+test("the state file is written with an fsync before its rename, and survives a reopen", () => {
+  const h = setup();
+  h.state.observe({ fingerprint: FP, status: "firing", startsAt: EPISODE_1 });
+  h.state.flush();
+  assert.equal(h.reopen().continues({ fingerprint: FP, status: "firing", startsAt: EPISODE_1 }), undefined, "not accepted yet, so not a continuation");
+  h.state.accept({ fingerprint: FP, status: "firing", startsAt: EPISODE_1 });
+  h.state.flush();
+  assert.ok(h.reopen().continues({ fingerprint: FP, status: "firing", startsAt: EPISODE_1 }));
 });
