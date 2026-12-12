@@ -145,8 +145,8 @@ test("the failure count is kept with the clock across a restart, reset by a post
 
 // -- Bug 192: a retired escalation whose alert still fires stays in front of a human ----------
 
-const firingAt = (lastSeenAt: number): AlertState => ({ fingerprint: "ed37c0a3bfd736d3", status: "firing", startsAtMs: NOW - 5 * 24 * HOUR, lastSeenAt });
-const resolvedState: AlertState = { fingerprint: "ed37c0a3bfd736d3", status: "resolved", startsAtMs: NOW - 5 * 24 * HOUR, lastSeenAt: NOW - HOUR };
+const firingAt = (lastSeenAt: number): AlertState => ({ fingerprint: "ed37c0a3bfd736d3", status: "firing", startsAtMs: NOW - 5 * 24 * HOUR, runStartsAtMs: NOW - 5 * 24 * HOUR, runBeganAt: NOW - 5 * 24 * HOUR, accepted: true, lastSeenAt });
+const resolvedState: AlertState = { fingerprint: "ed37c0a3bfd736d3", status: "resolved", startsAtMs: NOW - 5 * 24 * HOUR, runStartsAtMs: NOW - 5 * 24 * HOUR, runBeganAt: NOW - 5 * 24 * HOUR, accepted: true, lastSeenAt: NOW - HOUR };
 const lookupOf =
   (state: AlertState | undefined): FiringLookup =>
   () =>

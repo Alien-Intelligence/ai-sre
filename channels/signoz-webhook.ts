@@ -292,7 +292,7 @@ async function pushToSession(alerts: AlertmanagerAlert[], groupStatus: Alertmana
 // Legacy alerts wait before they reach the session (alert-hold.ts). Started once the session
 // connection is up, since a batch that came due during a restart is released at once.
 const flapHold = createFlapHold({ path: join(DATA_DIR, "alert-held.json") });
-flapHold.start((alerts, groupStatus) => releaseHeldAlerts(alerts, groupStatus, { dedupe: alertDedupe, push: pushToSession }));
+flapHold.start((alerts, groupStatus) => releaseHeldAlerts(alerts, groupStatus, { dedupe: alertDedupe, firingState, push: pushToSession }));
 
 // -- HTTP helpers for Node.js -------------------------------------------------
 

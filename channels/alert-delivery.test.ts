@@ -247,7 +247,7 @@ test("a restart does not re-push: a fresh dedupe on the same file drops the re-s
   const clock = Date.parse("2026-10-28T09:00:00Z");
   const pushedBefore: AlertmanagerAlert[] = [];
   const pushedAfter: AlertmanagerAlert[] = [];
-  const common = { firingState: { observe: () => {}, flush: () => {} }, remediate: () => {}, ticketer: NO_TICKETS, fixAlongside: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
+  const common = { firingState: { continues: () => undefined, accept: () => {}, release: () => {}, observe: () => {}, flush: () => {} }, remediate: () => {}, ticketer: NO_TICKETS, fixAlongside: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
 
   await deliverAlerts(payload([alert()], "am-s"), {
     ...common,
@@ -892,7 +892,7 @@ test("a restart while the issue is being filed does not turn the alert's retry i
   const clock = Date.parse("2026-10-28T09:00:00Z");
   let release: () => void = () => {};
   const slow: AlertTicketer = { ticketFor: () => new Promise((resolve) => (release = () => resolve(undefined))) };
-  const common = { firingState: { observe: () => {}, flush: () => {} }, remediate: () => {}, fixAlongside: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
+  const common = { firingState: { continues: () => undefined, accept: () => {}, release: () => {}, observe: () => {}, flush: () => {} }, remediate: () => {}, fixAlongside: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
   const pushedAfter: AlertmanagerAlert[] = [];
 
   const filing = deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-s"), { ...common, ticketer: slow, dedupe: createAlertDedupe({ path, now: () => clock }), push: async () => {} });
@@ -914,7 +914,7 @@ test("a restart while the issue is being filed does not turn the alert's retry i
 test("the claim is on disk once the push is done", async () => {
   const path = join(mkdtempSync(join(tmpdir(), "alert-delivery-")), "alert-dedupe.json");
   const clock = Date.parse("2026-10-28T09:00:00Z");
-  const common = { firingState: { observe: () => {}, flush: () => {} }, remediate: () => {}, fixAlongside: () => {}, ticketer: NO_TICKETS, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
+  const common = { firingState: { continues: () => undefined, accept: () => {}, release: () => {}, observe: () => {}, flush: () => {} }, remediate: () => {}, fixAlongside: () => {}, ticketer: NO_TICKETS, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
 
   await deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-s"), { ...common, dedupe: createAlertDedupe({ path, now: () => clock }), push: async () => {} });
   const again = await deliverAlerts(groupPayload([alert(HOP_DOWN)], "am-s"), { ...common, dedupe: createAlertDedupe({ path, now: () => clock }), push: async () => {} });
@@ -936,4 +936,81 @@ test("every delivery is told to the firing state: a firing, its dropped copy and
 
   await h.deliver(payload([alert({ status: "resolved", endsAt: "2026-10-28T10:00:00Z" })], "am-s"));
   assert.equal(lookup("a1b2c3d4e5f60718")?.status, "resolved", "a resolve nobody answers is still heard");
+});
+
+// -- The 2026-12-10 04:53Z shape: SigNoz Cloud restarted and moved every active rule's startsAt ----
+
+const RESET_STARTS_AT = "2026-10-28T08:52:45.123456789Z"; // same fractional seconds, later
+const NEXT_EPISODE = "2026-10-28T11:00:00.000000000Z";
+
+test("a startsAt reset without a resolve is the same alert: one push, one record of it, the duplicate counted", async () => {
+  const h = harness();
+
+  await h.deliver(payload([alert()], "am-s"));
+  h.advance(12 * 60_000);
+  const reset = await h.deliver(payload([alert({ startsAt: RESET_STARTS_AT })], "am-s"));
+
+  assert.equal(h.pushed.length, 1, "no second triage, so no second incident and no second escalation");
+  assert.equal(reset.counts.duplicates, 1);
+  assert.equal(reset.counts.pushed, 0);
+  // and the reset's own copy from the other Alertmanager, and its re-sends, are dropped too
+  await h.deliver(payload([alert({ startsAt: RESET_STARTS_AT })], "am-r"));
+  assert.equal(h.pushed.length, 1);
+  assert.match(h.logs.join("\n"), /still firing with no resolve since: its startsAt moved/);
+});
+
+test("firing, resolved, firing is two alerts: the second gets its own push", async () => {
+  const h = harness();
+
+  await h.deliver(payload([alert()], "am-s"));
+  h.advance(60_000);
+  await h.deliver(payload([alert({ status: "resolved", endsAt: "2026-10-28T09:01:00Z" })], "am-s"));
+  h.advance(60_000);
+  await h.deliver(payload([alert({ startsAt: NEXT_EPISODE })], "am-s"));
+
+  assert.equal(h.pushed.length, 2);
+});
+
+test("firing, resolved, then a reset-looking firing is a new alert too", async () => {
+  const h = harness();
+
+  await h.deliver(payload([alert()], "am-s"));
+  await h.deliver(payload([alert({ status: "resolved", endsAt: "2026-10-28T09:01:00Z" })], "am-s"));
+  await h.deliver(payload([alert({ startsAt: RESET_STARTS_AT })], "am-s"));
+
+  assert.equal(h.pushed.length, 2, "a resolve in between makes it new, whatever its startsAt looks like");
+});
+
+test("a reset after a restart of the bot, state reloaded from disk, is still the same alert", async () => {
+  const firingPath = join(mkdtempSync(join(tmpdir(), "alert-delivery-")), "alert-firing.json");
+  const before = harness({ firingPath });
+  await before.deliver(payload([alert()], "am-s"));
+
+  const after = harness({ firingPath }); // a new process: new dedupe in memory, the state on disk
+  const reset = await after.deliver(payload([alert({ startsAt: RESET_STARTS_AT })], "am-s"));
+
+  assert.equal(after.pushed.length, 0);
+  assert.equal(reset.counts.duplicates, 1);
+});
+
+test("a firing whose push failed is not 'already delivered': the reset or the other Alertmanager's copy still gets through", async () => {
+  const h = harness({ failPushes: 1 });
+
+  const failed = await h.deliver(payload([alert()], "am-s"));
+  const retry = await h.deliver(payload([alert({ startsAt: RESET_STARTS_AT })], "am-s"));
+
+  assert.equal(failed.httpStatus, 207);
+  assert.equal(retry.counts.duplicates, 0);
+  assert.equal(h.pushed.length, 1);
+});
+
+test("a run older than the dedupe TTL is pushed once more, as the dedupe's own bound says", async () => {
+  const h = harness();
+  await h.deliver(payload([alert()], "am-s"));
+  h.advance(DEDUPE_TTL_MS - 60_000);
+  await h.deliver(payload([alert({ startsAt: RESET_STARTS_AT })], "am-s"));
+  assert.equal(h.pushed.length, 1, "just inside the bound");
+  h.advance(2 * 60_000);
+  await h.deliver(payload([alert({ startsAt: "2026-11-04T09:00:00.123456789Z" })], "am-s"));
+  assert.equal(h.pushed.length, 2);
 });

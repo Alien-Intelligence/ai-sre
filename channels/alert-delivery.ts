@@ -68,7 +68,8 @@ export interface AlertDeliveryDeps {
   dedupe: AlertDedupe;
   /**
    * Told of every alert delivered, before any filter: copies and re-sends too, since they are the
-   * proof an alert still fires (alert-firing-state.ts). Never throws.
+   * proof an alert still fires, and it says which firings are the same alert again (alert-firing-state.ts).
+   * Never throws.
    */
   firingState: FiringState;
   /** Holds firing legacy alerts, and drops them if they resolve first. */
@@ -143,7 +144,7 @@ interface PushedAlert {
 async function pushGroup(
   accepted: PushedAlert[],
   groupStatus: AlertmanagerPayload["status"],
-  deps: Pick<AlertDeliveryDeps, "dedupe" | "push"> & { log: (line: string) => void },
+  deps: Pick<AlertDeliveryDeps, "dedupe" | "firingState" | "push"> & { log: (line: string) => void },
   ticket?: TicketOutcome
 ): Promise<{ failed: number }> {
   if (accepted.length === 0) return { failed: 0 };
@@ -157,6 +158,7 @@ async function pushGroup(
     for (const { alert, status, key } of accepted) {
       deps.log(`[signoz-webhook] could not push alert ${describeAlert(alert, status)} to the agent: ${errorMessage(err)}`);
       if (key !== undefined) deps.dedupe.release(key);
+      deps.firingState.release({ fingerprint: alert.fingerprint, status, startsAt: alert.startsAt });
     }
     return { failed: accepted.length };
   }
@@ -167,9 +169,16 @@ async function pushGroup(
 export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDeliveryDeps): Promise<AlertDeliveryResult> {
   const { dedupe, firingState, flapHold, resolvedReplier, push, remediate, ticketer, fixAlongside, log = (line: string) => console.error(line) } = deps;
 
-  // First, and whatever the filters decide: a dropped copy or resolve is still news about whether
-  // the alert fires. Written at once, so a restart cannot lose what a resolve just said.
-  for (const alert of payload.alerts) firingState.observe({ fingerprint: alert.fingerprint, status: alert.status ?? payload.status, startsAt: alert.startsAt });
+  // Before the filters, and whatever they decide: a dropped copy or resolve is still news about whether
+  // the alert fires. Which firings continue an alert already held as firing is asked first, since
+  // observing the delivery records it. Written at once, so a restart cannot lose what a resolve just said.
+  const continuing = new Map<AlertmanagerAlert, { ageMs: number; startsAtMoved: boolean }>();
+  for (const alert of payload.alerts) {
+    const identity = { fingerprint: alert.fingerprint, status: alert.status ?? payload.status, startsAt: alert.startsAt };
+    const run = firingState.continues(identity);
+    if (run !== undefined) continuing.set(alert, run);
+    firingState.observe(identity);
+  }
   firingState.flush();
 
   // Remediable alerts are handled in code and never reach the session. The Rundeck calls are
@@ -192,6 +201,16 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
     if (remediable.has(alert)) continue;
     const status = alert.status ?? payload.status;
     // A firing sentinel alert waits on Jira before its push; its claim reaches the disk after it
+    // A firing of an alert already held as firing is the same alert, whatever its startsAt: SigNoz
+    // Cloud reset every active rule's startsAt on 2026-12-10, and each looked new. Only a firing
+    // after a resolve (or after the run outlived the dedupe TTL) is a new one, and escalates afresh.
+    const run = continuing.get(alert);
+    if (run !== undefined) {
+      duplicates++;
+      log(`[signoz-webhook] dropped duplicate alert ${describeAlert(alert, status)}: first accepted ${seconds(run.ageMs)} ago${run.startsAtMoved ? ", still firing with no resolve since: its startsAt moved" : ""}`);
+      if (alert.labels?.sentinel_class) refile.push(alert);
+      continue;
+    }
     const filesIssue = status === "firing" && Boolean(alert.labels?.sentinel_class);
     const verdict = dedupe.claim({ fingerprint: alert.fingerprint, status, startsAt: alert.startsAt }, { deferPersist: filesIssue });
     if (verdict.kind === "duplicate") {
@@ -201,6 +220,8 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
       continue;
     }
     const accepted: Accepted = { alert, status, key: verdict.kind === "first" ? verdict.key : undefined };
+    // Held in memory at once like the claim, and withdrawn with its key if the push fails
+    if (verdict.kind === "first") firingState.accept({ fingerprint: alert.fingerprint, status, startsAt: alert.startsAt });
     if (status === "resolved") {
       resolves.push(accepted);
       continue;
@@ -270,8 +291,9 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
     if (isFixAlongside(alert)) fixAlongside(alert, ticket);
   }
 
-  const { failed } = await pushGroup(toPush, payload.status, { dedupe, push, log }, ticket);
+  const { failed } = await pushGroup(toPush, payload.status, { dedupe, firingState, push, log }, ticket);
   dedupe.flush();
+  firingState.flush();
 
   // A re-send is the only retry a failed filing gets: the group's issue is filed now if it still has
   // none, and the fix starts with it (the remediator's own record stops a second run). Skipped when
@@ -313,7 +335,7 @@ export async function deliverAlerts(payload: AlertmanagerPayload, deps: AlertDel
 export async function releaseHeldAlerts(
   alerts: AlertmanagerAlert[],
   groupStatus: AlertmanagerPayload["status"],
-  deps: Pick<AlertDeliveryDeps, "dedupe" | "push"> & { log?: (line: string) => void }
+  deps: Pick<AlertDeliveryDeps, "dedupe" | "firingState" | "push"> & { log?: (line: string) => void }
 ): Promise<void> {
   const log = deps.log ?? ((line: string) => console.error(line));
   const accepted: PushedAlert[] = alerts.map((alert) => {
@@ -322,5 +344,6 @@ export async function releaseHeldAlerts(
     return { alert, status, key: "key" in identity ? identity.key : undefined };
   });
   log(`[signoz-webhook] releasing ${accepted.length} legacy alert(s) held for ${FLAP_HOLD_MS / 60_000} min`);
-  await pushGroup(accepted, groupStatus, { dedupe: deps.dedupe, push: deps.push, log });
+  await pushGroup(accepted, groupStatus, { dedupe: deps.dedupe, firingState: deps.firingState, push: deps.push, log });
+  deps.firingState.flush();
 }
