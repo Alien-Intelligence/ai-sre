@@ -10,6 +10,7 @@
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { FiringLookup } from "./alert-firing-state.js";
+import type { UnrecordedAlert } from "./unrecorded-alerts.js";
 import { isTrivyEscalation } from "./escalation-policy.js";
 import { compareSeverity, type Escalation } from "./escalation-store.js";
 import { escapeSlackText } from "./slack-text.js";
@@ -41,37 +42,71 @@ function age(ms: number): string {
 
 const EMOJI = { critical: ":rotating_light:", warning: ":warning:", info: ":information_source:" } as const;
 
+/** What the sweep for pushed-but-never-logged alerts found, or why it could not tell. */
+export type UnrecordedReport = { alerts: UnrecordedAlert[] } | { error: string };
+
+export interface DigestOptions {
+  /** What signoz-webhook.ts last heard of each alert: escalations of an alert that still fires stay listed. */
+  firing?: FiringLookup;
+  /** Alerts the channel pushed and no incident row followed (unrecorded-alerts.ts). */
+  unrecorded?: UnrecordedReport;
+}
+
 /**
- * The digest's text, or undefined when nothing is waiting. Alert names come from the agent,
- * which read them from alerts: escaped, so the digest can never mention anyone.
+ * The digest's text, or undefined when nothing is waiting and nothing went unrecorded. Alert
+ * names come from the agent, which read them from alerts: escaped, so the digest can never
+ * mention anyone.
  */
 export function buildEscalationDigest(
   escalations: Iterable<Escalation>,
   now: number,
   threadLink: (channel: string, ts: string) => string,
-  options: { firing?: FiringLookup } = {}
+  options: DigestOptions = {}
 ): string | undefined {
-  const { firing } = options;
+  const { firing, unrecorded } = options;
   const waiting = waitingEscalations(escalations, firing);
-  if (waiting.length === 0) return undefined;
+  const missed = unrecorded !== undefined && "alerts" in unrecorded ? unrecorded.alerts : [];
+  if (waiting.length === 0 && missed.length === 0 && (unrecorded === undefined || "alerts" in unrecorded)) return undefined;
 
-  const lines = [
-    `:clipboard: *Unacknowledged escalations* — ${new Date(now).toISOString().slice(0, 10)}`,
-    `${waiting.length} waiting for an answer. A reply in a thread acknowledges it. Posted once a day, pages no one; ` +
-      `warnings are not reminded in their threads.`,
-    "",
-  ];
-  for (const e of waiting.slice(0, DIGEST_LISTED)) {
-    const thread = e.slackChannel !== undefined && e.slackThreadTs !== undefined ? ` <${threadLink(e.slackChannel, e.slackThreadTs)}|thread>` : "";
-    const state = firing?.(e.alertFingerprint);
-    const stillFiring = state?.status === "firing" ? `, *STILL FIRING* (last heard ${age(now - state.lastSeenAt)} ago)` : "";
-    const retired = e.superseded ? ", retired from reminders unanswered" : "";
+  const lines = [`:clipboard: *Unacknowledged escalations* — ${new Date(now).toISOString().slice(0, 10)}`];
+  if (waiting.length > 0) {
     lines.push(
-      `• ${EMOJI[e.severity]} *${escapeSlackText(e.alertName)}* [${escapeSlackText(e.environment.toUpperCase())}] ${e.severity}, ` +
-        `waiting ${age(now - e.escalatedAt)}${stillFiring}${retired}${thread}`
+      `${waiting.length} waiting for an answer. A reply in a thread acknowledges it. Posted once a day, pages no one; ` +
+        `warnings are not reminded in their threads.`,
+      ""
     );
+    for (const e of waiting.slice(0, DIGEST_LISTED)) {
+      const thread = e.slackChannel !== undefined && e.slackThreadTs !== undefined ? ` <${threadLink(e.slackChannel, e.slackThreadTs)}|thread>` : "";
+      const state = firing?.(e.alertFingerprint);
+      const stillFiring = state?.status === "firing" ? `, *STILL FIRING* (last heard ${age(now - state.lastSeenAt)} ago)` : "";
+      const retired = e.superseded ? ", retired from reminders unanswered" : "";
+      lines.push(
+        `• ${EMOJI[e.severity]} *${escapeSlackText(e.alertName)}* [${escapeSlackText(e.environment.toUpperCase())}] ${e.severity}, ` +
+          `waiting ${age(now - e.escalatedAt)}${stillFiring}${retired}${thread}`
+      );
+    }
+    if (waiting.length > DIGEST_LISTED) lines.push(`• … and ${waiting.length - DIGEST_LISTED} more`);
   }
-  if (waiting.length > DIGEST_LISTED) lines.push(`• … and ${waiting.length - DIGEST_LISTED} more`);
+
+  if (unrecorded !== undefined && "error" in unrecorded) {
+    if (waiting.length > 0) lines.push("");
+    lines.push(`:warning: Could not check whether every pushed alert was logged as an incident: ${escapeSlackText(unrecorded.error)}`);
+  } else if (missed.length > 0) {
+    if (waiting.length > 0) lines.push("");
+    lines.push(
+      `*Pushed to the agent and never logged as an incident* — ${missed.length}. The agent received them and no incident row, ` +
+        `escalation or ticket of theirs exists: nobody has triaged them.`,
+      ""
+    );
+    // Still firing first, then oldest first
+    const listed = [...missed].sort((a, b) => Number(firing?.(b.fingerprint)?.status === "firing") - Number(firing?.(a.fingerprint)?.status === "firing") || a.pushedAt - b.pushedAt);
+    for (const alert of listed.slice(0, DIGEST_LISTED)) {
+      const state = firing?.(alert.fingerprint);
+      const status = state?.status === "firing" ? ", *STILL FIRING*" : state?.status === "resolved" ? ", since resolved" : "";
+      lines.push(`• *${escapeSlackText(alert.alertName === "" ? alert.fingerprint : alert.alertName)}* pushed ${age(now - alert.pushedAt)} ago${status}`);
+    }
+    if (missed.length > DIGEST_LISTED) lines.push(`• … and ${missed.length - DIGEST_LISTED} more`);
+  }
   return lines.join("\n");
 }
 

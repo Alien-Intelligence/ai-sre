@@ -202,3 +202,29 @@ test("a new firing after the retirement has its own record, and the retired one 
   assert.match(text, /waiting 1 h/);
   assert.match(text, /p1790000099000100/);
 });
+
+// -- Bug 192 (c): pushed to the agent, never logged ---------------------------------------------
+
+const MISSED = { fingerprint: "ed37c0a3bfd736d3", alertName: "Journey failing: contract.backend.account", pushedAt: NOW - 4 * 24 * HOUR };
+
+test("pushed-but-never-logged alerts are listed with their age, still-firing ones flagged, even with no escalation waiting", () => {
+  const text = buildEscalationDigest([], NOW, link, { firing: lookupOf(firingAt(NOW - HOUR)), unrecorded: { alerts: [MISSED] } });
+
+  assert.ok(text);
+  assert.match(text, /Pushed to the agent and never logged as an incident\* — 1/);
+  assert.match(text, /• \*Journey failing: contract\.backend\.account\* pushed 4 d ago, \*STILL FIRING\*/);
+  assert.doesNotMatch(text, /waiting for an answer/);
+});
+
+test("a resolved one says so, and nothing unrecorded plus nothing waiting posts nothing", () => {
+  assert.match(buildEscalationDigest([], NOW, link, { firing: lookupOf(resolvedState), unrecorded: { alerts: [MISSED] } }) ?? "", /pushed 4 d ago, since resolved/);
+  assert.equal(buildEscalationDigest([], NOW, link, { unrecorded: { alerts: [] } }), undefined);
+});
+
+test("a sweep that could not run is said in the digest, never taken for a clean one", () => {
+  const text = buildEscalationDigest([], NOW, link, { unrecorded: { error: "could not check which pushed alerts were logged: boom <!channel>" } });
+
+  assert.ok(text);
+  assert.match(text, /Could not check whether every pushed alert was logged/);
+  assert.doesNotMatch(text, /<!channel>/);
+});
