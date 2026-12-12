@@ -58,27 +58,39 @@ async function identityOf(path: string): Promise<{ fingerprint: string; alertNam
   return { fingerprint, alertName: typeof alertName === "string" ? alertName : "" };
 }
 
+/** What the payload store holds: the pushes it could read, and what it could not, by name. */
+export interface PushedFirings {
+  pushes: PushedFiring[];
+  /** One line per directory or file it could not read; never the content, which can hold secrets. */
+  problems: string[];
+}
+
 /**
- * Every firing the channel retained since `sinceMs`, from the payload store at `dir`. A directory
- * it cannot read is an error, never "no pushes": a sweep that sees nothing must not look clean.
+ * Every firing the channel retained since `sinceMs`, from the payload store at `dir`. A file
+ * pruned between the listing and the read is gone, not an error. One that cannot be read or is
+ * not an alert is named in `problems` beside the real results, never replacing them. A store
+ * that cannot be listed at all is an error: a sweep that sees nothing must not look clean.
  */
-export async function listPushedFirings(dir: string, sinceMs: number): Promise<PushedFiring[]> {
+export async function listPushedFirings(dir: string, sinceMs: number): Promise<PushedFirings> {
   let directories: string[];
   try {
     directories = await readdir(dir);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { pushes: [], problems: [] };
     throw err;
   }
 
-  const pushed: PushedFiring[] = [];
+  const pushes: PushedFiring[] = [];
+  const problems: string[] = [];
   for (const name of directories) {
     let files: string[];
     try {
       files = await readdir(join(dir, name));
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOTDIR" || (err as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw err;
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOTDIR" || code === "ENOENT") continue;
+      problems.push(`${name}: ${errorMessage(err)}`);
+      continue;
     }
     const times = files
       .map((file) => ({ file, at: Number(FIRING_FILE.exec(file)?.[1]) }))
@@ -86,11 +98,18 @@ export async function listPushedFirings(dir: string, sinceMs: number): Promise<P
       .sort((a, b) => a.at - b.at);
     const newest = times.at(-1);
     if (newest === undefined) continue;
-    const identity = await identityOf(join(dir, name, newest.file));
+    let identity: { fingerprint: string; alertName: string };
+    try {
+      identity = await identityOf(join(dir, name, newest.file));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue; // pruned since the listing
+      problems.push(`${name}/${newest.file}: ${errorMessage(err)}`);
+      continue;
+    }
     if (isTrivyEscalation(identity.fingerprint)) continue;
-    for (const { at } of times) pushed.push({ ...identity, pushedAt: at });
+    for (const { at } of times) pushes.push({ ...identity, pushedAt: at });
   }
-  return pushed;
+  return { pushes, problems };
 }
 
 /**
@@ -158,17 +177,23 @@ export interface UnrecordedSweepOptions extends Omit<FetchLoggedOptions, "timeou
   now: number;
 }
 
+export interface UnrecordedSweep {
+  alerts: UnrecordedAlert[];
+  /** Payload files the sweep could not read (see PushedFirings). */
+  problems: string[];
+}
+
 /** The sweep: what was pushed in the last `days` days and never logged. Rejects when it cannot tell. */
-export async function sweepUnrecorded(options: UnrecordedSweepOptions): Promise<UnrecordedAlert[]> {
+export async function sweepUnrecorded(options: UnrecordedSweepOptions): Promise<UnrecordedSweep> {
   const { payloadsDir, now, days } = options;
   const since = now - days * 24 * 60 * 60 * 1000;
   try {
-    const [pushes, rows] = await withTimeout(
+    const [{ pushes, problems }, rows] = await withTimeout(
       Promise.all([listPushedFirings(payloadsDir, since), fetchLoggedRows({ ...options, timeoutMs: READ_TIMEOUT_MS })]),
       2 * READ_TIMEOUT_MS,
       "unrecorded alert sweep"
     );
-    return findUnrecorded(pushes, rows, now);
+    return { alerts: findUnrecorded(pushes, rows, now), problems };
   } catch (err) {
     throw new Error(`could not check which pushed alerts were logged: ${errorMessage(err)}`);
   }

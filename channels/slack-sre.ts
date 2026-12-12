@@ -1330,15 +1330,13 @@ let nextDigestAttemptAt = 0;
 // incident row for days. A sweep that cannot run is said in the digest, never taken for a clean one.
 async function findUnrecordedAlerts(now: number): Promise<UnrecordedReport> {
   try {
-    return {
-      alerts: await sweepUnrecorded({
-        scriptPath: KEDB_DIGEST_PATHS.scriptPath,
-        dbPath: KEDB_DIGEST_PATHS.dbPath,
-        payloadsDir: join(DATA_DIR, "alert-payloads"),
-        days: UNRECORDED_WINDOW_DAYS,
-        now,
-      }),
-    };
+    return await sweepUnrecorded({
+      scriptPath: KEDB_DIGEST_PATHS.scriptPath,
+      dbPath: KEDB_DIGEST_PATHS.dbPath,
+      payloadsDir: join(DATA_DIR, "alert-payloads"),
+      days: UNRECORDED_WINDOW_DAYS,
+      now,
+    });
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     console.error(`[slack-sre] unrecorded alert sweep failed: ${error}`);

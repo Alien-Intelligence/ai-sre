@@ -8,7 +8,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fingerprintDir } from "./alert-payload-store.js";
@@ -59,7 +59,7 @@ test("replay of 2026-12-07: pushed at 17:58, 18 other incidents logged, none for
 
   const found = await sweep(data);
 
-  assert.deepEqual(found, [{ fingerprint: JOURNEY_FP, alertName: JOURNEY, pushedAt: PUSHED_AT }]);
+  assert.deepEqual(found.alerts, [{ fingerprint: JOURNEY_FP, alertName: JOURNEY, pushedAt: PUSHED_AT }]);
 });
 
 test("a pushed alert that has its row is not listed, and neither is one whose row came before the push", async () => {
@@ -72,7 +72,7 @@ test("a pushed alert that has its row is not listed, and neither is one whose ro
     { fingerprint: JOURNEY_FP, alertName: JOURNEY, createdAt: "2026-12-07T09:00:00Z" }, // an earlier episode's row
   ]);
 
-  assert.deepEqual((await sweep(data)).map((a) => a.fingerprint), [JOURNEY_FP]);
+  assert.deepEqual((await sweep(data)).alerts.map((a) => a.fingerprint), [JOURNEY_FP]);
 });
 
 test("each push is judged on its own: an episode logged does not hide an earlier one that was not", async () => {
@@ -83,7 +83,7 @@ test("each push is judged on its own: an episode logged does not hide an earlier
   writeFileSync(join(dir, `${second}-000-firing.json`), readFileLike(join(dir, `${PUSHED_AT}-000-firing.json`)));
   database(data, [{ fingerprint: JOURNEY_FP, alertName: JOURNEY, createdAt: "2026-12-10T05:10:00Z" }]);
 
-  assert.deepEqual((await sweep(data)).map((a) => a.pushedAt), [PUSHED_AT]);
+  assert.deepEqual((await sweep(data)).alerts.map((a) => a.pushedAt), [PUSHED_AT]);
 });
 
 function readFileLike(path: string): string {
@@ -111,23 +111,42 @@ test("Trivy findings, resolved payloads and pushes older than the window are not
   retain(data, "ancient-fp", NOW - 9 * 24 * HOUR, "Ancient");
   database(data, []);
 
-  assert.deepEqual(await sweep(data), []);
+  assert.deepEqual((await sweep(data)).alerts, []);
 });
 
 test("a missing payload directory is no pushes, and an unreadable database is an error, never a clean sweep", async () => {
   const data = dataDir();
   database(data, []);
-  assert.deepEqual(await sweep(data), []);
+  assert.deepEqual(await sweep(data), { alerts: [], problems: [] });
 
   const empty = dataDir(); // payloads exist, the database does not
   retain(empty, JOURNEY_FP, PUSHED_AT, JOURNEY);
   await assert.rejects(sweep(empty), /could not check which pushed alerts were logged: incidents\.sh logged exited 1.*No incidents database/s);
 });
 
-test("a payload file that is not an alert is an error, not a skipped alert", async () => {
+test("a malformed payload is named next to the real results, and a file pruned mid-sweep is simply gone", async () => {
   const data = dataDir();
-  const dir = join(data, "alert-payloads", "broken-fp");
+  retain(data, JOURNEY_FP, PUSHED_AT, JOURNEY);
+  database(data, []);
+  const broken = join(data, "alert-payloads", "broken-fp");
+  mkdirSync(broken, { recursive: true });
+  writeFileSync(join(broken, `${PUSHED_AT}-000-firing.json`), "{ not json");
+  mkdirSync(join(data, "alert-payloads", "empty-fp"), { recursive: true }); // a directory with nothing in it
+
+  const found = await sweep(data);
+
+  assert.deepEqual(found.alerts.map((a) => a.fingerprint), [JOURNEY_FP], "the real result is not replaced by the bad file");
+  assert.equal(found.problems.length, 1);
+  assert.match(found.problems[0], /^broken-fp\/\d+-000-firing\.json: /);
+  assert.doesNotMatch(found.problems[0], /not json/, "never the content");
+});
+
+test("a payload file that is gone when it is read (pruned since the listing) is not a problem", async () => {
+  const data = dataDir();
+  const dir = join(data, "alert-payloads", "pruned-fp");
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, `${PUSHED_AT}-000-firing.json`), "{ not json");
-  await assert.rejects(listPushedFirings(join(data, "alert-payloads"), 0), SyntaxError);
+  // Listed by readdir, ENOENT on read: what a prune between the two looks like
+  symlinkSync(join(data, "nowhere.json"), join(dir, `${PUSHED_AT}-000-firing.json`));
+
+  assert.deepEqual(await listPushedFirings(join(data, "alert-payloads"), 0), { pushes: [], problems: [] });
 });

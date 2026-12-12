@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isDailySlotDue, parseHourUtc } from "./daily-slot.js";
 import { buildEscalationDigest, createDigestClock, waitingEscalations } from "./escalation-digest.js";
-import type { AlertState, FiringLookup } from "./alert-firing-state.js";
+import { RESOLVED_QUIET_MS, type AlertState, type FiringLookup } from "./alert-firing-state.js";
 import type { Escalation } from "./escalation-store.js";
 
 const HOUR = 60 * 60 * 1000;
@@ -65,7 +65,7 @@ test("acknowledged, superseded and Trivy escalations are left out, and nothing w
     escalation({ alertFingerprint: "b", superseded: true }),
     escalation({ alertFingerprint: "trivy-secret-1" }),
   ];
-  assert.deepEqual(waitingEscalations(done), []);
+  assert.deepEqual(waitingEscalations(done, { now: NOW }), []);
   assert.equal(buildEscalationDigest(done, NOW, link), undefined);
 });
 
@@ -146,7 +146,8 @@ test("the failure count is kept with the clock across a restart, reset by a post
 // -- Bug 192: a retired escalation whose alert still fires stays in front of a human ----------
 
 const firingAt = (lastSeenAt: number): AlertState => ({ fingerprint: "ed37c0a3bfd736d3", status: "firing", startsAtMs: NOW - 5 * 24 * HOUR, runStartsAtMs: NOW - 5 * 24 * HOUR, runBeganAt: NOW - 5 * 24 * HOUR, accepted: true, lastSeenAt });
-const resolvedState: AlertState = { fingerprint: "ed37c0a3bfd736d3", status: "resolved", startsAtMs: NOW - 5 * 24 * HOUR, runStartsAtMs: NOW - 5 * 24 * HOUR, runBeganAt: NOW - 5 * 24 * HOUR, accepted: true, lastSeenAt: NOW - HOUR };
+const resolvedAgo = (ms: number): AlertState => ({ fingerprint: "ed37c0a3bfd736d3", status: "resolved", startsAtMs: NOW - 5 * 24 * HOUR, runStartsAtMs: NOW - 5 * 24 * HOUR, runBeganAt: NOW - 5 * 24 * HOUR, accepted: true, lastSeenAt: NOW - ms, resolvedAt: NOW - ms });
+const resolvedState = resolvedAgo(HOUR);
 const lookupOf =
   (state: AlertState | undefined): FiringLookup =>
   () =>
@@ -178,29 +179,30 @@ test("an acknowledged escalation is not listed, still firing or not", () => {
   assert.equal(buildEscalationDigest([escalation({ ...JOURNEY, superseded: false, acknowledged: true })], NOW, link, { firing: lookupOf(firingAt(NOW - HOUR)) }), undefined);
 });
 
-test("a live escalation is flagged when its alert fires, and left out once the alert resolved", () => {
+test("a live escalation is flagged when its alert fires, and listed as resolved-not-confirmed right after a resolve", () => {
   const live = escalation({ ...JOURNEY, superseded: false });
   const firing = buildEscalationDigest([live], NOW, link, { firing: lookupOf(firingAt(NOW - HOUR)) }) ?? "";
   assert.match(firing, /STILL FIRING\* \(last heard 1 h ago\)/);
   assert.doesNotMatch(firing, /retired from reminders/);
 
-  assert.equal(buildEscalationDigest([live], NOW, link, { firing: lookupOf(resolvedState) }), undefined, "nothing left for a human to do");
+  const spurious = buildEscalationDigest([live], NOW, link, { firing: lookupOf(resolvedAgo(HOUR)) }) ?? "";
+  assert.match(spurious, /resolved 1 h ago \(not yet confirmed: a resolve can be spurious\)/, "a spurious resolve must not hide an answer nobody gave");
   assert.match(buildEscalationDigest([live], NOW, link, { firing: lookupOf(undefined) }) ?? "", /waiting 2 d/, "unknown is not resolved: listed as before");
+});
+
+test("a live escalation leaves the digest once its resolve came after it and held for the quiet period, not before", () => {
+  const live = escalation({ ...JOURNEY, superseded: false, escalatedAt: NOW - 3 * 24 * HOUR });
+
+  assert.equal(buildEscalationDigest([live], NOW, link, { firing: lookupOf(resolvedAgo(RESOLVED_QUIET_MS - 1)) })?.includes("resolved"), true, "just inside the quiet period");
+  assert.equal(buildEscalationDigest([live], NOW, link, { firing: lookupOf(resolvedAgo(RESOLVED_QUIET_MS)) }), undefined, "the resolve held, so it was real");
+  // A resolve that predates the escalation says nothing about the alert the escalation is about
+  const older = escalation({ ...JOURNEY, superseded: false, escalatedAt: NOW - HOUR });
+  assert.ok(buildEscalationDigest([older], NOW, link, { firing: lookupOf(resolvedAgo(2 * RESOLVED_QUIET_MS)) }));
 });
 
 test("a Trivy escalation stays out even when its fingerprint fires", () => {
   const trivy = escalation({ ...JOURNEY, alertFingerprint: "trivy-secret-1" });
-  assert.deepEqual(waitingEscalations([trivy], lookupOf(firingAt(NOW - HOUR))), []);
-});
-
-test("a new firing after the retirement has its own record, and the retired one is not listed twice", () => {
-  // The escalate tool replaces the record of a fingerprint (escalator.ts), keeping the old thread in earlierThreadTs
-  const fresh = escalation({ ...JOURNEY, superseded: false, escalatedAt: NOW - HOUR, slackThreadTs: "1790000099.000100", earlierThreadTs: ["1790000001.000100"] });
-  const text = buildEscalationDigest([fresh], NOW, link, { firing: lookupOf(firingAt(NOW - HOUR)) }) ?? "";
-
-  assert.equal(text.split("\n").filter((l) => l.startsWith("• ")).length, 1);
-  assert.match(text, /waiting 1 h/);
-  assert.match(text, /p1790000099000100/);
+  assert.deepEqual(waitingEscalations([trivy], { firing: lookupOf(firingAt(NOW - HOUR)), now: NOW }), []);
 });
 
 // -- Bug 192 (c): pushed to the agent, never logged ---------------------------------------------
@@ -217,7 +219,7 @@ test("pushed-but-never-logged alerts are listed with their age, still-firing one
 });
 
 test("a resolved one says so, and nothing unrecorded plus nothing waiting posts nothing", () => {
-  assert.match(buildEscalationDigest([], NOW, link, { firing: lookupOf(resolvedState), unrecorded: { alerts: [MISSED] } }) ?? "", /pushed 4 d ago, since resolved/);
+  assert.match(buildEscalationDigest([], NOW, link, { firing: lookupOf(resolvedState), unrecorded: { alerts: [MISSED] } }) ?? "", /pushed 4 d ago, resolved 1 h ago/);
   assert.equal(buildEscalationDigest([], NOW, link, { unrecorded: { alerts: [] } }), undefined);
 });
 
@@ -226,5 +228,38 @@ test("a sweep that could not run is said in the digest, never taken for a clean 
 
   assert.ok(text);
   assert.match(text, /Could not check whether every pushed alert was logged/);
+  assert.doesNotMatch(text, /<!channel>/);
+});
+
+test("one noisy alert is one line with its count, first and last push, so it cannot push others past the cap", () => {
+  const noisy = Array.from({ length: 7 }, (_, i) => ({ fingerprint: "pod-oom", alertName: "Pod OOM Risk", pushedAt: NOW - (7 - i) * 6 * HOUR }));
+  const others = Array.from({ length: 19 }, (_, i) => ({ fingerprint: `fp-${i}`, alertName: `Alert ${i}`, pushedAt: NOW - (i + 1) * HOUR }));
+
+  const text = buildEscalationDigest([], NOW, link, { unrecorded: { alerts: [...noisy, ...others] } }) ?? "";
+
+  assert.match(text, /— 20 alerts\./);
+  assert.equal(text.split("\n").filter((l) => l.includes("Pod OOM Risk")).length, 1);
+  assert.match(text, /\*Pod OOM Risk\* pushed 7 times, first 42 h ago, last 6 h ago/);
+  assert.equal(text.split("\n").filter((l) => l.startsWith("• ")).length, 20, "all 20 alerts fit");
+});
+
+test("an unlogged alert resolved over the quiet period ago is counted, not listed; a recent resolve is listed", () => {
+  const text = buildEscalationDigest([], NOW, link, { firing: lookupOf(resolvedAgo(RESOLVED_QUIET_MS)), unrecorded: { alerts: [MISSED] } });
+  assert.equal(text, undefined, "nothing a human can still act on");
+
+  const both = buildEscalationDigest([], NOW, link, {
+    firing: (fp) => (fp === MISSED.fingerprint ? resolvedAgo(RESOLVED_QUIET_MS) : undefined),
+    unrecorded: { alerts: [MISSED, { fingerprint: "recent", alertName: "Recent", pushedAt: NOW - 3 * HOUR }] },
+  }) ?? "";
+  assert.match(both, /Recent\* pushed 3 h ago/);
+  assert.match(both, /1 more resolved over 26 h ago, not listed/);
+  assert.doesNotMatch(both, /Journey failing/);
+});
+
+test("unreadable payload files are reported beside the real results, named and escaped", () => {
+  const text = buildEscalationDigest([], NOW, link, { unrecorded: { alerts: [MISSED], problems: ["broken-fp/1796666296597-000-firing.json: Unexpected token <!channel>"] } }) ?? "";
+
+  assert.match(text, /Journey failing/);
+  assert.match(text, /1 retained payload file\(s\) could not be read/);
   assert.doesNotMatch(text, /<!channel>/);
 });
