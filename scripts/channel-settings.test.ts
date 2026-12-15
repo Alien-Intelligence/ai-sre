@@ -24,8 +24,6 @@ const COMPLETE_SETTINGS: Record<string, string> = {
   SLACK_BOT_TOKEN: "xoxb-test-token",
   SLACK_APP_TOKEN: "xapp-test-token",
   SRE_SLACK_CHANNEL: "C0TESTCHAN",
-  SRE_OPERATORS: "U0TEST:Leo",
-  SRE_KEDB_APPROVERS: "U0TEST",
   TRIVY_WEBHOOK_TOKEN: "trivy-secret",
   JIRA_BASE_URL: "https://example.atlassian.net",
   JIRA_USER_EMAIL: "sre-agent@example.com",
@@ -92,11 +90,13 @@ test("missing_channel_settings names every unset or blank setting", () => {
 // Runs the real start-agent.sh from a sandbox copy, with its .env, a tmux that only logs
 // (has-session succeeds when a session is said to be running, anything else fails) and the
 // Slack stub curl. The environment is built from scratch so no real setting leaks in.
-function startAgent(env: Record<string, string>, sessionRunning: boolean) {
+function startAgent(env: Record<string, string>, sessionRunning: boolean, options: { withRoster?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "sre-start-"));
   const bin = join(dir, "bin");
   mkdirSync(join(dir, "scripts/lib"), { recursive: true });
   mkdirSync(bin);
+  mkdirSync(join(dir, "channels"));
+  if (options.withRoster !== false) copyFileSync("channels/operators.json", join(dir, "channels/operators.json"));
   copyFileSync("scripts/start-agent.sh", join(dir, "scripts/start-agent.sh"));
   for (const lib of readdirSync("scripts/lib")) copyFileSync(join("scripts/lib", lib), join(dir, "scripts/lib", lib));
   writeFileSync(join(dir, ".env"), Object.entries(env).map(([name, value]) => `${name}=${value}\n`).join(""));
@@ -214,5 +214,29 @@ test("a log file the agent cannot append to is refused too", { skip: process.get
 
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /channels\.log is not writable/);
+  assert.deepEqual(result.tmuxCalls, ["has-session -t sre-agent"]);
+});
+
+// The roster is channels/operators.json since 0.17.0. A leftover SRE_OPERATORS or
+// SRE_KEDB_APPROVERS in .env would be refused by the channels after the running session was
+// killed, and a deploy that lost the file would fail the same way: both are caught first.
+for (const stale of ["SRE_OPERATORS", "SRE_KEDB_APPROVERS"]) {
+  test(`a start with ${stale} still in .env is refused before the running session is touched`, () => {
+    const result = startAgent({ ...COMPLETE_SETTINGS, [stale]: "U0TEST" }, true);
+
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, new RegExp(`not restarting: \\.env still sets ${stale}`));
+    assert.match(result.stderr, /channels\/operators\.json/);
+    assert.match(result.stderr, /session already running was left as it is/);
+    assert.deepEqual(result.tmuxCalls, ["has-session -t sre-agent"]);
+    assert.match(JSON.parse(result.slackBody ?? "{}").text, new RegExp(`still sets ${stale}`));
+  });
+}
+
+test("a start whose release lacks channels/operators.json is refused before the running session is touched", () => {
+  const result = startAgent(COMPLETE_SETTINGS, true, { withRoster: false });
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /not restarting: the operator roster .*channels\/operators\.json is missing/);
   assert.deepEqual(result.tmuxCalls, ["has-session -t sre-agent"]);
 });

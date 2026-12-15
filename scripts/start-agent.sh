@@ -67,6 +67,15 @@ if [ -n "$MISSING_SETTINGS" ]; then
     "add them to \`.env\` on the agent VM (see \`.env.example\`)"
 fi
 
+# The operator roster is the tracked channels/operators.json; a leftover SRE_OPERATORS or
+# SRE_KEDB_APPROVERS in .env, or a release that did not carry the file, stops the channels (see
+# channel-settings.sh).
+ROSTER_PROBLEM="$(operator_roster_problem)"
+if [ -n "$ROSTER_PROBLEM" ]; then
+  refuse_start "$ROSTER_PROBLEM" \
+    "delete SRE_OPERATORS and SRE_KEDB_APPROVERS from \`.env\` on the agent VM, and make sure the deployed tree has \`channels/operators.json\` (INSTALL.md, \"Deploying a release\")"
+fi
+
 # Each channel also refuses to start when it cannot append to its log file (channel-log.ts),
 # for the same reason: checked here, the running session is not killed for it (see log-dir.sh).
 LOG_DIR_PROBLEM="$(channel_log_dir_problem)"

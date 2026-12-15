@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -60,7 +60,6 @@ const TRIVY_ENV = {
   TRIVY_WEBHOOK_HOST: "127.0.0.1",
   SLACK_BOT_TOKEN: "xoxb-test",
   SRE_SLACK_CHANNEL: "C0TEST",
-  SRE_OPERATORS: "U1:Leo",
   JIRA_BASE_URL: "https://example.atlassian.net",
   JIRA_USER_EMAIL: "sre@example.com",
   JIRA_API_TOKEN: "jira-secret",
@@ -74,7 +73,7 @@ function startTrivy(env: Record<string, string | undefined>) {
   });
 }
 
-for (const variable of ["SLACK_BOT_TOKEN", "SRE_SLACK_CHANNEL", "SRE_OPERATORS", "JIRA_BASE_URL", "JIRA_USER_EMAIL", "JIRA_API_TOKEN"]) {
+for (const variable of ["SLACK_BOT_TOKEN", "SRE_SLACK_CHANNEL", "JIRA_BASE_URL", "JIRA_USER_EMAIL", "JIRA_API_TOKEN"]) {
   test(`channels/trivy-webhook.ts refuses to start without ${variable}`, () => {
     const result = startTrivy({ ...TRIVY_ENV, [variable]: undefined });
 
@@ -150,8 +149,6 @@ const SLACK_ENV = {
   SLACK_BOT_TOKEN: "xoxb-test",
   SLACK_APP_TOKEN: "xapp-test",
   SRE_SLACK_CHANNEL: "C0TEST",
-  SRE_OPERATORS: "U054PDMV69X:Leo,U059X19MH8U:Adrien",
-  SRE_KEDB_APPROVERS: "U054PDMV69X",
 };
 
 function startSlack(env: Record<string, string | undefined>) {
@@ -162,19 +159,53 @@ function startSlack(env: Record<string, string | undefined>) {
   });
 }
 
-test("channels/slack-sre.ts refuses to start without SRE_KEDB_APPROVERS", () => {
-  const result = startSlack({ ...SLACK_ENV, SRE_KEDB_APPROVERS: undefined });
+/** A roster file in a fresh directory, for SRE_OPERATORS_FILE. */
+function rosterFile(content: string): string {
+  const path = join(mkdtempSync(join(tmpdir(), "sre-roster-startup-")), "operators.json");
+  writeFileSync(path, content);
+  return path;
+}
 
-  assert.notEqual(result.status, 0, "channel must exit non-zero");
-  assert.match(result.stderr, /SRE_KEDB_APPROVERS is required/);
-});
+const STALE_ROSTER_ENV = [
+  ["SRE_OPERATORS", "U054PDMV69X:Leo,U059X19MH8U:Adrien,U09KNNY8GGJ:Ghislain"],
+  ["SRE_KEDB_APPROVERS", "U054PDMV69X"],
+] as const;
+
+for (const [variable, value] of STALE_ROSTER_ENV) {
+  for (const script of ["channels/slack-sre.ts", "channels/trivy-webhook.ts"]) {
+    test(`${script} refuses to start while ${variable} is still set: the roster is channels/operators.json`, () => {
+      const env = { ...SLACK_ENV, ...TRIVY_ENV, [variable]: value };
+      const result = script.includes("slack") ? startSlack(env) : startTrivy(env);
+
+      assert.notEqual(result.status, 0, "channel must exit non-zero");
+      assert.match(result.stderr, new RegExp(`${variable} is set`));
+      assert.match(result.stderr, /Delete SRE_\w+ from \.env/);
+      assert.match(result.stderr, /channels\/operators\.json/);
+    });
+  }
+}
 
 test("channels/slack-sre.ts refuses an approver who is not an operator", () => {
-  const result = startSlack({ ...SLACK_ENV, SRE_KEDB_APPROVERS: "U0NOTANOP" });
+  const file = rosterFile(JSON.stringify({ operators: [{ slack_user_id: "U054PDMV69X", name: "Leo" }], kedb_approvers: ["U0NOTANOP"] }));
+  const result = startSlack({ ...SLACK_ENV, SRE_OPERATORS_FILE: file });
 
   assert.notEqual(result.status, 0, "channel must exit non-zero");
-  assert.match(result.stderr, /U0NOTANOP is not in SRE_OPERATORS/);
+  assert.match(result.stderr, /U0NOTANOP is not an operator/);
 });
+
+for (const script of ["channels/slack-sre.ts", "channels/trivy-webhook.ts"]) {
+  test(`${script} refuses a roster file that is malformed or missing, naming it`, () => {
+    const run = (file: string) => (script.includes("slack") ? startSlack({ ...SLACK_ENV, SRE_OPERATORS_FILE: file }) : startTrivy({ ...TRIVY_ENV, SRE_OPERATORS_FILE: file }));
+
+    const malformed = run(rosterFile("{not json"));
+    assert.notEqual(malformed.status, 0);
+    assert.match(malformed.stderr, /is not valid JSON/);
+
+    const missing = run(join(tmpdir(), "no-such-roster-dir", "operators.json"));
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /cannot read the operator roster .*no-such-roster-dir/);
+  });
+}
 
 // The follow-up is what keeps an operator from waiting in silence; a typo must not turn it off.
 test("channels/slack-sre.ts refuses an OPERATOR_FOLLOWUP_MS that is not a positive integer", () => {

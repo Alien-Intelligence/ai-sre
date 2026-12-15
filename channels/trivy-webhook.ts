@@ -31,7 +31,7 @@ import { parseHourUtc } from "./daily-slot.js";
 import { createKedbLookup, DEFAULT_KEDB_DIR } from "./kedb-index.js";
 import { createKedbTriageRecorder } from "./kedb-triage-record.js";
 import { createJiraClient, readJiraConfig } from "./jira-client.js";
-import { operatorMentions, parseOperators } from "./operators.js";
+import { loadOperatorConfig, operatorMentions, staleRosterMessage } from "./operators.js";
 import { readBodyWithLimit, RequestBodyTooLarge } from "./request-body.js";
 import {
   describeIssues,
@@ -78,7 +78,7 @@ const AUTH_TOKEN = requireWebhookToken(process.env, "TRIVY_WEBHOOK_TOKEN");
 // This channel posts to Slack itself, with the same bot and channel as slack-sre.ts
 const SLACK_BOT_TOKEN = requireSetting("SLACK_BOT_TOKEN", "the xoxb- bot token slack-sre.ts uses");
 const SRE_SLACK_CHANNEL = requireSetting("SRE_SLACK_CHANNEL", "the team channel ID slack-sre.ts posts in");
-const OPERATOR_MENTIONS = operatorMentions(parseOperators(requireSetting("SRE_OPERATORS", "the operator roster")));
+const OPERATOR_MENTIONS = operatorMentions(loadOperators());
 const JIRA = readJiraConfig(process.env);
 // A VulnerabilityReport for a large image lists every CVE and runs to several MB
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
@@ -121,6 +121,13 @@ const slack = createSlackPoster(
 );
 const jira = createJiraClient(JIRA, { timeoutMs: JIRA_TIMEOUT_MS });
 
+
+/** The roster is the tracked channels/operators.json; the old SRE_OPERATORS variable is refused (operators.ts). */
+function loadOperators() {
+  const stale = staleRosterMessage(process.env);
+  if (stale !== undefined) throw new Error(stale);
+  return loadOperatorConfig(process.env).operators;
+}
 
 function requireSetting(name: string, what: string): string {
   const value = process.env[name]?.trim();

@@ -61,16 +61,16 @@ import { withTimeout } from "./with-timeout.js";
 import { normalizeReplyText } from "./slack-text.js";
 import { isTrivyEscalation, TRIVY_ESCALATION_REFUSED } from "./escalation-policy.js";
 import {
+  loadOperatorConfig,
   operatorMentions,
   operatorRoster,
-  parseOperators,
+  staleRosterMessage,
   type OperatorRoster,
 } from "./operators.js";
 import { DEFAULT_KEDB_DIR } from "./kedb-index.js";
 import { createKedbGit } from "./kedb-git.js";
 import { createKedbLoop, type KedbLoop, type ToolOutcome } from "./kedb-loop.js";
 import { createProposalStore } from "./proposal-store.js";
-import { parseApprovers } from "./kedb-approvers.js";
 import { createIncidentLookup } from "./incident-lookup.js";
 import { DEFAULT_SENTINEL_DIR } from "./alert-ticket.js";
 import { createOperatorWait } from "./operator-wait.js";
@@ -109,21 +109,6 @@ const SRE_SLACK_CHANNEL = requireEnv(
   "SRE_SLACK_CHANNEL",
   "  The Slack channel ID the agent lives in (e.g. C09MWNB6WL8)."
 );
-// "U123:Leo,U456:Adrien,U789:Ghislain" — the only users the agent listens to,
-// and the only ones who may approve or deny permission requests.
-const SRE_OPERATORS_RAW = requireEnv(
-  "SRE_OPERATORS",
-  '  Format: "U054PDMV69X:Leo,U059X19MH8U:Adrien,U09KNNY8GGJ:Ghislain"'
-);
-
-// Slack user IDs, comma-separated, of the only people whose "yes" applies a runbook
-// (KEDB) change the agent proposed. Each must also be in SRE_OPERATORS. No default: who may
-// change the agent's triage knowledge is never implicit.
-const SRE_KEDB_APPROVERS_RAW = requireEnv(
-  "SRE_KEDB_APPROVERS",
-  '  Slack user IDs, comma-separated, e.g. "U054PDMV69X" (Leo).'
-);
-
 /**
  * An optional integer setting, or exit with an actionable message. A typo here must not
  * quietly turn a timer off (parseInt("5m") is 5, parseInt("") is NaN), and a value outside
@@ -209,19 +194,16 @@ const OPERATOR_FOLLOWUP_MS = msEnv("OPERATOR_FOLLOWUP_MS", 5 * 60 * 1000, 1);
 const REPO_DIR = dirname(dirname(resolve(fileURLToPath(import.meta.url))));
 const DATA_DIR = process.env.SRE_DATA_DIR ?? join(REPO_DIR, "data");
 
+// The operators (the only users the agent listens to, and the only ones who may approve or
+// deny permission requests) and the KEDB approvers come from the tracked channels/operators.json.
+// The old SRE_OPERATORS and SRE_KEDB_APPROVERS variables are refused, so a stale .env cannot differ
+// from what was reviewed.
 let OPERATORS: OperatorRoster;
-try {
-  OPERATORS = parseOperators(SRE_OPERATORS_RAW);
-} catch (err) {
-  console.error(
-    `[slack-sre] ${err instanceof Error ? err.message : String(err)}`
-  );
-  process.exit(1);
-}
-
 let KEDB_APPROVERS: Map<string, string>;
 try {
-  KEDB_APPROVERS = parseApprovers(SRE_KEDB_APPROVERS_RAW, OPERATORS);
+  const stale = staleRosterMessage(process.env);
+  if (stale !== undefined) throw new Error(stale);
+  ({ operators: OPERATORS, kedbApprovers: KEDB_APPROVERS } = loadOperatorConfig(process.env));
 } catch (err) {
   console.error(`[slack-sre] ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
@@ -653,7 +635,7 @@ Message types that arrive automatically:
 type="runbook_*" (feedback, applied, rejected, stale, failed) is about your runbook proposal proposal_id: CLAUDE.md "Learning loop".`;
 
 // Fail loudly if the instructions overrun. The overrun is invisible from the source —
-// SRE_OPERATORS is interpolated, so the roster's length is what decides whether the last
+// The operator roster is interpolated, so the roster's length is what decides whether the last
 // line survives. Refusing to start beats running with instructions the agent never sees.
 const MAX_INSTRUCTION_CHARS = 2048;
 
@@ -669,7 +651,7 @@ if (CHANNEL_INSTRUCTIONS.length > MAX_INSTRUCTION_CHARS) {
       )
   );
   console.error(
-    "[slack-sre] shorten the instructions template, or trim the SRE_OPERATORS display names."
+    "[slack-sre] shorten the instructions template, or trim the operator display names."
   );
   process.exit(1);
 }
@@ -1265,7 +1247,7 @@ slackApp.message(async ({ message }) => {
 // Start Slack Socket Mode
 await slackApp.start();
 console.error(
-  `[slack-sre] connected to Slack via Socket Mode — channel ${SRE_SLACK_CHANNEL}, operators: ${OPERATOR_ROSTER}`
+  `[slack-sre] connected to Slack via Socket Mode — channel ${SRE_SLACK_CHANNEL}, operators: ${OPERATOR_ROSTER}; KEDB approvers: ${operatorRoster(KEDB_APPROVERS)} (channels/operators.json)`
 );
 
 // -- Escalation nag timer -----------------------------------------------------

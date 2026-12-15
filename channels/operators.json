@@ -1,0 +1,7 @@
+{
+  "operators": [
+    { "slack_user_id": "U054PDMV69X", "name": "Leo" },
+    { "slack_user_id": "U059X19MH8U", "name": "Adrien" }
+  ],
+  "kedb_approvers": ["U054PDMV69X"]
+}

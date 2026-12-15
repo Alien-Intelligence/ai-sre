@@ -97,7 +97,7 @@ export interface KedbLoopOptions {
   poster: SlackPost;
   /** Pushes an event into the Claude session. Rejections are logged, never thrown. */
   notifyAgent(content: string, meta: Record<string, string>): Promise<void>;
-  /** Slack user id → display name of the people who may approve (SRE_KEDB_APPROVERS). */
+  /** Slack user id → display name of the people who may approve (kedb_approvers in channels/operators.json). */
   approvers: ReadonlyMap<string, string>;
   /** The team channel proposals are posted in. */
   channel: string;

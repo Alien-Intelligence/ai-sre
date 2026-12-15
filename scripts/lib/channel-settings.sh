@@ -9,7 +9,8 @@
 # have yet. Checked here first, the missing names go to the log and the team channel, and
 # the session that is running is left alone. Since 0.5.0 the SigNoz channel needs the Rundeck
 # endpoint and token for sentinel's remediable alerts, which a VM upgraded in place lacks too.
-# Since 0.9.0 the Slack channel needs SRE_KEDB_APPROVERS for the runbook learning loop.
+# Since 0.17.0 the operators and the KEDB approvers are not settings any more: they are the tracked
+# channels/operators.json (operator_roster_problem below).
 # Since 0.12.0 the SigNoz channel also files the SDS issue of a ticket-kind alert group (the
 # same Jira credentials the Trivy channel uses).
 #
@@ -21,13 +22,10 @@ REQUIRED_CHANNEL_SETTINGS=(
   SIGNOZ_WEBHOOK_TOKEN
   RUNDECK_URL
   RUNDECK_API_TOKEN
-  # slack-sre; trivy-webhook posts with the same bot, channel and operator roster
+  # slack-sre; trivy-webhook posts with the same bot and channel
   SLACK_BOT_TOKEN
   SLACK_APP_TOKEN
   SRE_SLACK_CHANNEL
-  SRE_OPERATORS
-  # slack-sre: who may approve the agent's runbook (KEDB) proposals (since 0.9.0)
-  SRE_KEDB_APPROVERS
   # trivy-webhook
   TRIVY_WEBHOOK_TOKEN
   JIRA_BASE_URL
@@ -43,4 +41,22 @@ missing_channel_settings() {
     [[ "${!name:-}" =~ [^[:space:]] ]] || missing+=("$name")
   done
   printf '%s' "${missing[*]}"
+}
+
+# operator_roster_problem: what is wrong with the operator roster, empty when it is usable. The
+# roster is the tracked channels/operators.json since 0.17.0. Each channel refuses to start when
+# the file is unreadable, or while the old SRE_OPERATORS / SRE_KEDB_APPROVERS is still set (a
+# leftover would silently differ from what was reviewed), and start-agent.sh would learn that only
+# after it had killed the working session. Presence only: the channels validate the content.
+# Needs SRE_DIR, the agent's directory.
+operator_roster_problem() {
+  local file="${SRE_OPERATORS_FILE:-${SRE_DIR:?}/channels/operators.json}" name stale=()
+  for name in SRE_OPERATORS SRE_KEDB_APPROVERS; do
+    [ -z "${!name+x}" ] || stale+=("$name")
+  done
+  if [ "${#stale[@]}" -gt 0 ]; then
+    printf '.env still sets %s, which the operator roster channels/operators.json replaced and the channels now refuse' "${stale[*]}"
+  elif [ ! -r "$file" ]; then
+    printf 'the operator roster %s is missing or unreadable' "$file"
+  fi
 }
