@@ -93,7 +93,7 @@ sudo chown sre-agent:sre-agent /var/log/sre-agent
 # Channel log rotation. The channels (signoz-webhook, slack-sre, trivy-webhook) are MCP servers
 # spawned by the Claude Code session, so pm2 never sees their stderr: each appends its lines to
 # /var/log/sre-agent/channels.log (SRE_LOG_DIR overrides the directory) and refuses to start if
-# it cannot. Every line is appended with its own open, so plain rotation is safe: no copytruncate.
+# it cannot (start-agent.sh checks the directory first and refuses the restart, telling the team channel, rather than kill the running session). Every line is appended with its own open, so plain rotation is safe: no copytruncate.
 sudo tee /etc/logrotate.d/sre-agent >/dev/null <<'EOF'
 /var/log/sre-agent/channels.log {
     daily

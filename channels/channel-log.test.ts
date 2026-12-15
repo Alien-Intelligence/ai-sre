@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAlertPayloadStore } from "./alert-payload-store.js";
@@ -51,21 +51,31 @@ test("a line a channel module logs through its default log reaches the file, wit
 test("installChannelLog appends console.error and console.warn lines and leaves them on stderr", () => {
   const dir = tempDir();
   const seen: string[] = [];
-  const target = {
-    error: (...args: unknown[]) => void seen.push(`error:${args.join(" ")}`),
-    warn: (...args: unknown[]) => void seen.push(`warn:${args.join(" ")}`),
-  };
+  const record = (kind: string) => (...args: unknown[]) => void seen.push(`${kind}:${args.join(" ")}`);
+  const target = { error: record("error"), warn: record("warn"), log: record("log"), info: record("info"), debug: record("debug") };
   const log = installChannelLog({ channel: "slack-sre", env: { SRE_LOG_DIR: dir }, target, now: () => STARTED });
 
   target.error("[slack-sre] posted", 3, "escalations");
   target.warn("[slack-sre] slow");
+  // What a library logs at INFO must not reach stdout, the MCP stream: it lands on stderr
+  target.info("[INFO]  bolt-app connected");
+  target.log("a log");
+  target.debug("a debug");
   log.uninstall();
   target.error("[slack-sre] after uninstall");
 
-  assert.deepEqual(seen, ["error:[slack-sre] posted 3 escalations", "warn:[slack-sre] slow", "error:[slack-sre] after uninstall"]);
+  assert.deepEqual(seen, [
+    "error:[slack-sre] posted 3 escalations",
+    "warn:[slack-sre] slow",
+    "error:[INFO]  bolt-app connected",
+    "error:a log",
+    "error:a debug",
+    "error:[slack-sre] after uninstall",
+  ]);
   const written = readLog(dir);
   assert.match(written, /2026-12-15T10:00:00\.000Z slack-sre \[slack-sre\] posted 3 escalations\n/);
   assert.match(written, / slack-sre \[slack-sre\] slow\n/);
+  assert.match(written, / slack-sre \[INFO\]  bolt-app connected\n/);
   assert.doesNotMatch(written, /after uninstall/);
 });
 
@@ -144,3 +154,39 @@ for (const [script, channel, variable] of [
     );
   });
 }
+
+test("channels.log is created with mode 0640", () => {
+  const dir = tempDir();
+  const log = installChannelLog({ channel: "signoz-webhook", env: { SRE_LOG_DIR: dir } });
+  log.uninstall();
+  assert.equal(statSync(join(dir, CHANNEL_LOG_FILE)).mode & 0o777, 0o640 & ~process.umask());
+});
+
+// A child that installs the log, then does what the channel would: log through the console
+// methods, or let a promise rejection go unhandled. Stdout is the MCP stream.
+function runInstalled(body: string, dir: string) {
+  const code = `import { installChannelLog } from "./channels/channel-log.ts";
+installChannelLog({ channel: "probe", env: { SRE_LOG_DIR: ${JSON.stringify(dir)} } });
+${body}`;
+  return spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { encoding: "utf8", timeout: 15_000 });
+}
+
+test("what a library logs at INFO stays off stdout and reaches the file", () => {
+  const dir = tempDir();
+  const result = runInstalled(`console.info("[INFO]  bolt-app connected"); console.log("plain"); console.debug("dbg");`, dir);
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "", "stdout carries the MCP protocol only");
+  assert.match(result.stderr, /\[INFO\]  bolt-app connected/);
+  assert.match(readLog(dir), / probe \[INFO\]  bolt-app connected\n/);
+});
+
+test("an unhandled rejection reaches the file and still kills the process with exit 1", () => {
+  const dir = tempDir();
+  const result = runInstalled(`Promise.reject(new Error("rejected-in-handler"));\nsetTimeout(() => { console.error("still alive"); }, 500);`, dir);
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.doesNotMatch(result.stderr, /still alive/, "the rejection must stop the process, not be swallowed");
+  assert.match(result.stderr, /fatal: unhandled rejection: rejected-in-handler/);
+  assert.match(readLog(dir), / probe \[channel-log\] unhandledRejection: Error: rejected-in-handler/);
+});

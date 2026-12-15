@@ -161,3 +161,58 @@ test("a refused start is still logged when the team channel cannot be told", () 
   assert.equal(result.slackBody, undefined);
   assert.deepEqual(result.tmuxCalls, ["has-session -t sre-agent"]);
 });
+
+// The channels refuse to start when they cannot append to their log (channel-log.ts), which
+// start-agent.sh would see only as a port left unbound after it had killed the session; slack-sre
+// has no port at all. So the log directory is checked first, with the settings.
+function logDirCase(prepare: (dir: string) => string) {
+  const dir = mkdtempSync(join(tmpdir(), "sre-logdir-"));
+  const logDir = prepare(dir);
+  return startAgent({ ...COMPLETE_SETTINGS, SRE_LOG_DIR: logDir }, true);
+}
+
+for (const [name, prepare, expected] of [
+  ["missing", (dir: string) => join(dir, "absent"), /the log directory .*absent does not exist/],
+  [
+    "not a directory",
+    (dir: string) => {
+      writeFileSync(join(dir, "file"), "");
+      return join(dir, "file");
+    },
+    /the log path .*file is not a directory/,
+  ],
+  [
+    "not writable",
+    (dir: string) => {
+      mkdirSync(join(dir, "ro"));
+      chmodSync(join(dir, "ro"), 0o500);
+      return join(dir, "ro");
+    },
+    /the log directory .*ro is not writable/,
+  ],
+] as const) {
+  test(`a start with a ${name} log directory is refused before the running session is touched`, { skip: name === "not writable" && process.getuid?.() === 0 }, () => {
+    const result = logDirCase(prepare);
+
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /not restarting: /);
+    assert.match(result.stderr, expected);
+    assert.match(result.stderr, /session already running was left as it is/);
+    assert.deepEqual(result.tmuxCalls, ["has-session -t sre-agent"]);
+    const notice = JSON.parse(result.slackBody ?? "{}") as { text?: string };
+    assert.match(notice.text ?? "", /Restart refused/);
+    assert.match(notice.text ?? "", expected);
+  });
+}
+
+test("a log file the agent cannot append to is refused too", { skip: process.getuid?.() === 0 }, () => {
+  const result = logDirCase((dir) => {
+    writeFileSync(join(dir, "channels.log"), "");
+    chmodSync(join(dir, "channels.log"), 0o400);
+    return dir;
+  });
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /channels\.log is not writable/);
+  assert.deepEqual(result.tmuxCalls, ["has-session -t sre-agent"]);
+});
