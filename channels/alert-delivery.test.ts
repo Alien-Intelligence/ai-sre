@@ -612,12 +612,29 @@ test("a sentinel_class alert is never held: journeys, hops and any other class a
   }
 });
 
-test("a critical legacy alert is held like any other legacy alert", async () => {
+test("a critical legacy alert is pushed at once, not held", async () => {
   const h = harness();
 
   await h.deliver(payload([legacy({ labels: { alertname: "Pod CrashLooping", severity: "critical" } })], "am-s"));
 
-  assert.equal(h.pushes.length, 0);
+  assert.equal(h.pushes.length, 1);
+  assert.equal(h.flapHold.size(), 0);
+});
+
+test("in a mixed group only the legacy non-critical alert is held", async () => {
+  const h = harness();
+
+  await h.deliver(
+    payload(
+      [
+        legacy({ fingerprint: "crit", labels: { alertname: "WAL Archiving Failing", severity: "critical" } }),
+        legacy({ fingerprint: "warn", labels: { alertname: "Disk 80%", severity: "warning" } }),
+      ],
+      "am-s"
+    )
+  );
+
+  assert.equal(h.pushes.length, 1);
   assert.equal(h.flapHold.size(), 1);
 });
 
