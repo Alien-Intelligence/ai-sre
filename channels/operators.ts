@@ -24,11 +24,14 @@ export interface OperatorConfig {
   kedbApprovers: Map<string, string>;
 }
 
-/** The tracked roster. SRE_OPERATORS_FILE points elsewhere, for tests only. */
+/** The tracked roster. Not configurable: an environment setting that could point elsewhere would bypass the review. */
 export const OPERATORS_FILE = fileURLToPath(new URL("./operators.json", import.meta.url));
 
-/** The variables the roster used to be in. */
-const STALE_ROSTER_VARIABLES = ["SRE_OPERATORS", "SRE_KEDB_APPROVERS"] as const;
+/** The variables the roster used to be in, and the path override that existed briefly: none may be set. */
+const STALE_ROSTER_VARIABLES = ["SRE_OPERATORS", "SRE_KEDB_APPROVERS", "SRE_OPERATORS_FILE"] as const;
+
+/** Clears the variable from pm2, which stores the environment it was started with and reuses it on `restart`. */
+export const PM2_RESET_COMMAND = "pm2 delete sre-agent && pm2 start ecosystem.config.cjs && pm2 save";
 
 const SLACK_USER_ID = /^[UW][A-Z0-9]{2,}$/;
 // The name is interpolated into the agent's instructions and its logs: no line breaks, no Slack markup
@@ -104,7 +107,7 @@ export function parseOperatorConfig(raw: string, source: string): OperatorConfig
 }
 
 /** Reads and validates the roster. @throws Error naming the file when it cannot be read or is invalid. */
-export function loadOperatorConfig(env: NodeJS.ProcessEnv, path: string = env.SRE_OPERATORS_FILE?.trim() || OPERATORS_FILE): OperatorConfig {
+export function loadOperatorConfig(path: string = OPERATORS_FILE): OperatorConfig {
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
@@ -125,8 +128,9 @@ export function staleRosterMessage(env: NodeJS.ProcessEnv): string | undefined {
   if (stale.length === 0) return undefined;
   return (
     `${stale.map((name) => `${name} is set`).join(" and ")}: the operator roster is now the reviewed file channels/operators.json ` +
-    `and the environment can no longer override it. Delete ${stale.join(" and ")} from .env (and any other environment of this process), ` +
-    `then restart. To change who is an operator, edit channels/operators.json in an MR.`
+    `and no environment setting can override it. ${stale.join(" and ")} is still in the environment, from .env or from pm2's saved environment ` +
+    `(pm2 keeps what it was started with, and \`pm2 restart\` reuses it). Delete it from .env, then clear pm2's copy: ${PM2_RESET_COMMAND}. ` +
+    `To change who is an operator, edit channels/operators.json in an MR.`
   );
 }
 

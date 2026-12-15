@@ -426,15 +426,31 @@ not in `.env`, so every change is an MR and ships with the release:
 
 Both channels validate it at startup (ID format, unique IDs, `kedb_approvers` a non-empty subset of
 `operators`) and exit 1 on any fault; `channels/operators.test.ts` fails the MR's `node-test` job on
-a malformed file. `SRE_OPERATORS` and `SRE_KEDB_APPROVERS` must **not** be set in `.env` any more: the
-channels refuse to start while either is, so a stale value cannot override the reviewed file, and
-`start-agent.sh` refuses the restart (leaving the running session alone) when either is set or the
-deployed tree lacks the file. **Before deploying 0.17.0, delete both lines from the VM's `.env`.**
+a malformed file. `SRE_OPERATORS`, `SRE_KEDB_APPROVERS` and `SRE_OPERATORS_FILE` must **not** be set
+any more: the channels refuse to start while any is, so a stale value cannot override the reviewed
+file. `start-agent.sh` runs the channels' own roster check first and refuses the restart (leaving the
+running session alone) when one is set or the deployed file is missing or invalid.
+
+**pm2 keeps the environment it was started with**, and `pm2 restart` reuses it: `ecosystem.config.cjs`
+copies `.env` into it at `pm2 start`. Deleting a line from `.env` therefore does not clear it, and the
+refusal would repeat forever, after a reboot and `pm2 resurrect` too. After editing `.env`, reset pm2:
+
+```bash
+cd ~/sre-agent && pm2 delete sre-agent && pm2 start ecosystem.config.cjs && pm2 save
+```
+
+**Before deploying 0.17.0, delete `SRE_OPERATORS` and `SRE_KEDB_APPROVERS` from the VM's `.env` and run
+that reset** (the deploy's last step below, instead of a plain `pm2 restart`).
+
+**Rolling back to 0.16.1** needs the old variables back: put `SRE_OPERATORS` (`"<id>:<name>,..."`) and
+`SRE_KEDB_APPROVERS` (`"<id>,..."`) in `.env` first (0.16.1 refuses to start without them; take the values
+from `channels/operators.json` of 0.17.0), then reset pm2 so its saved environment carries them:
+`cd ~/sre-agent && pm2 delete sre-agent && pm2 start ecosystem.config.cjs && pm2 save`.
 
 **Offboarding an operator:**
 
 1. MR on `channels/operators.json` removing their entry (and their ID from `kedb_approvers`).
-2. Merge, then deploy the release ("Deploying a release"): the rsync copies the file.
+2. Merge, then deploy the release ("Deploying a release"): the rsync copies the file, `pm2 restart` reloads it.
 3. Verify the startup log line lists the right people: `grep 'connected to Slack' /var/log/sre-agent/channels.log | tail -1`
    shows `operators: ...; KEDB approvers: ...`, and the person is not in it.
 4. Remove them from the Slack channel and revoke any other access they had (the roster does not do that).
@@ -888,6 +904,9 @@ rsync -rcn --itemize-changes "$S/export-new/" "${VM}:sre-agent/" | grep -v '^\.d
 ssh "$VM" 'cd sre-agent && npm ls --omit=dev --depth=0 > /dev/null && echo prod-deps-ok'
 
 ssh "$VM" 'pm2 restart sre-agent'   # by name; the session answers /health/session again after about 80 s
+# The release that introduced channels/operators.json (0.17.0) instead needs, after the .env edit
+# (see "Operator roster"), because pm2 reuses its saved environment on restart:
+#   ssh "$VM" 'cd sre-agent && pm2 delete sre-agent && pm2 start ecosystem.config.cjs && pm2 save'
 ```
 
 Run `npm ci` on the VM only when `package-lock.json` changed beyond its `version`. A change under

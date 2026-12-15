@@ -203,7 +203,7 @@ let KEDB_APPROVERS: Map<string, string>;
 try {
   const stale = staleRosterMessage(process.env);
   if (stale !== undefined) throw new Error(stale);
-  ({ operators: OPERATORS, kedbApprovers: KEDB_APPROVERS } = loadOperatorConfig(process.env));
+  ({ operators: OPERATORS, kedbApprovers: KEDB_APPROVERS } = loadOperatorConfig());
 } catch (err) {
   console.error(`[slack-sre] ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);

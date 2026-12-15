@@ -44,19 +44,14 @@ missing_channel_settings() {
 }
 
 # operator_roster_problem: what is wrong with the operator roster, empty when it is usable. The
-# roster is the tracked channels/operators.json since 0.17.0. Each channel refuses to start when
-# the file is unreadable, or while the old SRE_OPERATORS / SRE_KEDB_APPROVERS is still set (a
-# leftover would silently differ from what was reviewed), and start-agent.sh would learn that only
-# after it had killed the working session. Presence only: the channels validate the content.
-# Needs SRE_DIR, the agent's directory.
+# roster is the tracked channels/operators.json since 0.17.0. Each channel exits 1 when the file is
+# unreadable or invalid, or while the old SRE_OPERATORS / SRE_KEDB_APPROVERS (or a path override) is
+# set, and start-agent.sh would learn that only after it had killed the working session. So the
+# channels' own check (channels/check-operators.ts: the same loader) runs here first. Needs SRE_DIR,
+# the agent's directory, and bun on PATH.
 operator_roster_problem() {
-  local file="${SRE_OPERATORS_FILE:-${SRE_DIR:?}/channels/operators.json}" name stale=()
-  for name in SRE_OPERATORS SRE_KEDB_APPROVERS; do
-    [ -z "${!name+x}" ] || stale+=("$name")
-  done
-  if [ "${#stale[@]}" -gt 0 ]; then
-    printf '.env still sets %s, which the operator roster channels/operators.json replaced and the channels now refuse' "${stale[*]}"
-  elif [ ! -r "$file" ]; then
-    printf 'the operator roster %s is missing or unreadable' "$file"
+  local out
+  if ! out="$(cd "${SRE_DIR:?}" && bun channels/check-operators.ts 2>&1)"; then
+    printf '%s' "${out:-the operator roster check (channels/check-operators.ts) failed without a message}"
   fi
 }

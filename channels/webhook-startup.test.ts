@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -159,16 +159,27 @@ function startSlack(env: Record<string, string | undefined>) {
   });
 }
 
-/** A roster file in a fresh directory, for SRE_OPERATORS_FILE. */
-function rosterFile(content: string): string {
-  const path = join(mkdtempSync(join(tmpdir(), "sre-roster-startup-")), "operators.json");
-  writeFileSync(path, content);
-  return path;
+/**
+ * A copy of the channels, with `roster` as their channels/operators.json, to start a channel
+ * against another roster: the roster path is not configurable, so the test moves the code.
+ */
+function sandboxWithRoster(roster: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "sre-roster-sandbox-"));
+  cpSync("channels", join(dir, "channels"), { recursive: true });
+  copyFileSync("package.json", join(dir, "package.json"));
+  symlinkSync(join(process.cwd(), "node_modules"), join(dir, "node_modules"));
+  writeFileSync(join(dir, "channels/operators.json"), roster);
+  return dir;
+}
+
+function startIn(dir: string, script: string, env: Record<string, string | undefined>) {
+  return spawnSync(process.execPath, ["--import", "tsx", script], { cwd: dir, env: { ...process.env, SRE_LOG_DIR: LOG_DIR, ...env }, encoding: "utf8", timeout: 15_000 });
 }
 
 const STALE_ROSTER_ENV = [
   ["SRE_OPERATORS", "U054PDMV69X:Leo,U059X19MH8U:Adrien,U09KNNY8GGJ:Ghislain"],
   ["SRE_KEDB_APPROVERS", "U054PDMV69X"],
+  ["SRE_OPERATORS_FILE", "/tmp/another-roster.json"],
 ] as const;
 
 for (const [variable, value] of STALE_ROSTER_ENV) {
@@ -179,15 +190,16 @@ for (const [variable, value] of STALE_ROSTER_ENV) {
 
       assert.notEqual(result.status, 0, "channel must exit non-zero");
       assert.match(result.stderr, new RegExp(`${variable} is set`));
-      assert.match(result.stderr, /Delete SRE_\w+ from \.env/);
+      assert.match(result.stderr, /Delete it from \.env/);
+      assert.match(result.stderr, /pm2 delete sre-agent && pm2 start ecosystem\.config\.cjs && pm2 save/);
       assert.match(result.stderr, /channels\/operators\.json/);
     });
   }
 }
 
 test("channels/slack-sre.ts refuses an approver who is not an operator", () => {
-  const file = rosterFile(JSON.stringify({ operators: [{ slack_user_id: "U054PDMV69X", name: "Leo" }], kedb_approvers: ["U0NOTANOP"] }));
-  const result = startSlack({ ...SLACK_ENV, SRE_OPERATORS_FILE: file });
+  const dir = sandboxWithRoster(JSON.stringify({ operators: [{ slack_user_id: "U054PDMV69X", name: "Leo" }], kedb_approvers: ["U0NOTANOP"] }));
+  const result = startIn(dir, "channels/slack-sre.ts", SLACK_ENV);
 
   assert.notEqual(result.status, 0, "channel must exit non-zero");
   assert.match(result.stderr, /U0NOTANOP is not an operator/);
@@ -195,15 +207,17 @@ test("channels/slack-sre.ts refuses an approver who is not an operator", () => {
 
 for (const script of ["channels/slack-sre.ts", "channels/trivy-webhook.ts"]) {
   test(`${script} refuses a roster file that is malformed or missing, naming it`, () => {
-    const run = (file: string) => (script.includes("slack") ? startSlack({ ...SLACK_ENV, SRE_OPERATORS_FILE: file }) : startTrivy({ ...TRIVY_ENV, SRE_OPERATORS_FILE: file }));
+    const env = script.includes("slack") ? SLACK_ENV : TRIVY_ENV;
 
-    const malformed = run(rosterFile("{not json"));
+    const malformed = startIn(sandboxWithRoster("{not json"), script, env);
     assert.notEqual(malformed.status, 0);
     assert.match(malformed.stderr, /is not valid JSON/);
 
-    const missing = run(join(tmpdir(), "no-such-roster-dir", "operators.json"));
+    const dir = sandboxWithRoster("{}");
+    rmSync(join(dir, "channels/operators.json"));
+    const missing = startIn(dir, script, env);
     assert.notEqual(missing.status, 0);
-    assert.match(missing.stderr, /cannot read the operator roster .*no-such-roster-dir/);
+    assert.match(missing.stderr, /cannot read the operator roster .*operators\.json/);
   });
 }
 

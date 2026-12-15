@@ -126,7 +126,7 @@ const jira = createJiraClient(JIRA, { timeoutMs: JIRA_TIMEOUT_MS });
 function loadOperators() {
   const stale = staleRosterMessage(process.env);
   if (stale !== undefined) throw new Error(stale);
-  return loadOperatorConfig(process.env).operators;
+  return loadOperatorConfig().operators;
 }
 
 function requireSetting(name: string, what: string): string {
