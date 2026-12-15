@@ -89,6 +89,23 @@ sudo npm install -g @anthropic-ai/claude-code
 # Log directory
 sudo mkdir -p /var/log/sre-agent
 sudo chown sre-agent:sre-agent /var/log/sre-agent
+
+# Channel log rotation. The channels (signoz-webhook, slack-sre, trivy-webhook) are MCP servers
+# spawned by the Claude Code session, so pm2 never sees their stderr: each appends its lines to
+# /var/log/sre-agent/channels.log (SRE_LOG_DIR overrides the directory) and refuses to start if
+# it cannot (start-agent.sh checks the directory first and refuses the restart, telling the team channel, rather than kill the running session). Every line is appended with its own open, so plain rotation is safe: no copytruncate.
+sudo tee /etc/logrotate.d/sre-agent >/dev/null <<'EOF'
+/var/log/sre-agent/channels.log {
+    daily
+    rotate 14
+    maxsize 100M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 sre-agent sre-agent
+}
+EOF
 ```
 
 ## 4. Clone the SRE agent repo
@@ -425,7 +442,7 @@ channel handles them in code and never hands them to Claude:
   notifications are ignored.
 - The job posts its own outcome to #alerts-ops. If it does not fix the problem, sentinel's
   stage 2 (`Hop down: <hop>`) escalates to a human; the agent does nothing more.
-- Each call to Rundeck times out after 10 s. The execution id is logged to pm2's error log
+- Each call to Rundeck times out after 10 s. The execution id is logged to `channels.log`
   (`[sentinel-remediation] started actions/... execution <id>`) and kept in the record.
 
 Since 0.12.0 the same channel also files an **SDS issue at alert creation** and can run a fix
@@ -793,8 +810,9 @@ curl -s -X POST "https://$SRE_AGENT_HOSTNAME/alert" \
 # SSH to the VM
 ssh sre-agent@163.172.138.203
 
-# Check logs
+# Check logs (pm2 holds only the start script's lines; the channels write to channels.log)
 pm2 logs sre-agent --lines 50
+tail -50 /var/log/sre-agent/channels.log
 
 # View agent screen
 tmux attach -t sre-agent   # Ctrl+B D to detach
@@ -807,7 +825,7 @@ journalctl -u sre-agent-session-watchdog --since -1h
 sudo cat /var/lib/sre-agent-watchdog/last_restart
 
 # Which alerts were pushed, dropped as duplicates, held, dropped as flapping, and which resolves were answered (one line each)
-grep -E '\[signoz-webhook\] (pushed alert|dropped duplicate alert|holding|releasing|dropped flapping alert|dropped resolved alert|answered resolved alert)' /var/log/sre-agent/error.log | tail -20
+grep -E '\[signoz-webhook\] (pushed alert|dropped duplicate alert|holding|releasing|dropped flapping alert|dropped resolved alert|answered resolved alert)' /var/log/sre-agent/channels.log | tail -20
 
 # Update code, CLAUDE.md and scripts: see "Deploying a release" below
 ```

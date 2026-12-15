@@ -47,7 +47,12 @@ function database(data: string, rows: Array<{ fingerprint: string | null; alertN
   }
 }
 
-const sweep = (data: string, now = NOW) => sweepUnrecorded({ scriptPath: SCRIPT, dbPath: join(data, "incidents.db"), payloadsDir: join(data, "alert-payloads"), days: 7, now });
+// `incidents.sh logged --days` counts back from the real clock (sqlite's 'now'), not from the
+// injected `now`: widen the window by the real time elapsed since NOW so the 7 days still end at
+// NOW whenever the test runs. A fixed 7 expired on 2026-12-14 and dropped every fixture row.
+const SWEEP_DAYS = 7 + Math.ceil((Date.now() - NOW) / (24 * HOUR));
+
+const sweep = (data: string, now = NOW) => sweepUnrecorded({ scriptPath: SCRIPT, dbPath: join(data, "incidents.db"), payloadsDir: join(data, "alert-payloads"), days: SWEEP_DAYS, now });
 
 /** 18 other incidents on 2026-12-07, as on the bot. */
 const OTHERS = Array.from({ length: 18 }, (_, i) => ({ fingerprint: `other-${i}`, alertName: `Other ${i}`, createdAt: `2026-12-07T${String(8 + Math.floor(i / 2)).padStart(2, "0")}:${i % 2 === 0 ? "05" : "35"}:00Z` }));
@@ -108,7 +113,7 @@ test("Trivy findings, resolved payloads and pushes older than the window are not
   const data = dataDir();
   retain(data, "trivy-secret-1", PUSHED_AT, "Exposed secret");
   retain(data, "resolved-fp", PUSHED_AT, "Resolved one", "resolved");
-  retain(data, "ancient-fp", NOW - 9 * 24 * HOUR, "Ancient");
+  retain(data, "ancient-fp", NOW - (SWEEP_DAYS + 2) * 24 * HOUR, "Ancient");
   database(data, []);
 
   assert.deepEqual((await sweep(data)).alerts, []);

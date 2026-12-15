@@ -31,29 +31,48 @@ TRIVY_PORT="${TRIVY_WEBHOOK_PORT:-8790}"
 source "$SRE_DIR/scripts/lib/wait-for-port.sh"
 # shellcheck source=scripts/lib/channel-settings.sh
 source "$SRE_DIR/scripts/lib/channel-settings.sh"
+# shellcheck source=scripts/lib/log-dir.sh
+source "$SRE_DIR/scripts/lib/log-dir.sh"
 # shellcheck source=scripts/lib/notify-ops.sh
 source "$SRE_DIR/scripts/lib/notify-ops.sh"
 # shellcheck source=scripts/lib/session-cgroup.sh
 source "$SRE_DIR/scripts/lib/session-cgroup.sh"
+
+# refuse_start <what is wrong> <what to do>: the checks below run before the running session is
+# stopped, so a restart that could not succeed leaves it as it is. Says so on stderr and to the
+# team channel, then exits 1.
+refuse_start() {
+  local problem="$1" action="$2" running
+  if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
+    running="The session already running was left as it is, on the code it started with."
+  else
+    running="No agent session is running: alerts and Slack are not being handled."
+  fi
+  echo "[start-agent] not restarting: ${problem}. ${running}" >&2
+  notify_ops ":rotating_light: *SRE Agent Health Alert*
+
+*Restart refused:* the agent on ${HOSTNAME} did not restart at $(date -u '+%Y-%m-%d %H:%M UTC'): ${problem}.
+*Impact:* ${running}
+*Action needed:* ${action}, then \`pm2 restart sre-agent\`." \
+    || echo "[start-agent] ERROR: the team channel could not be told that the restart was refused" >&2
+  exit 1
+}
 
 # A channel without its settings never binds its port, so the new session could not take
 # alert ingestion over. Refuse before stopping the running session (see
 # channel-settings.sh), and say which settings are missing.
 MISSING_SETTINGS="$(missing_channel_settings)"
 if [ -n "$MISSING_SETTINGS" ]; then
-  if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
-    RUNNING="The session already running was left as it is, on the code it started with."
-  else
-    RUNNING="No agent session is running: alerts and Slack are not being handled."
-  fi
-  echo "[start-agent] not restarting: .env does not set ${MISSING_SETTINGS}, which the channels need to start. ${RUNNING}" >&2
-  notify_ops ":rotating_light: *SRE Agent Health Alert*
+  refuse_start ".env does not set ${MISSING_SETTINGS}, which the channels need to start" \
+    "add them to \`.env\` on the agent VM (see \`.env.example\`)"
+fi
 
-*Restart refused:* the agent on ${HOSTNAME} did not restart at $(date -u '+%Y-%m-%d %H:%M UTC'): its \`.env\` does not set ${MISSING_SETTINGS}, which the channels need to start.
-*Impact:* ${RUNNING}
-*Action needed:* add them to \`.env\` on the agent VM (see \`.env.example\`), then \`pm2 restart sre-agent\`." \
-    || echo "[start-agent] ERROR: the team channel could not be told that the restart was refused" >&2
-  exit 1
+# Each channel also refuses to start when it cannot append to its log file (channel-log.ts),
+# for the same reason: checked here, the running session is not killed for it (see log-dir.sh).
+LOG_DIR_PROBLEM="$(channel_log_dir_problem)"
+if [ -n "$LOG_DIR_PROBLEM" ]; then
+  refuse_start "${LOG_DIR_PROBLEM}, and the channels refuse to start without a log directory" \
+    "create it and make it writable by $(id -un) (INSTALL.md section 3), or set \`SRE_LOG_DIR\` in \`.env\` to a writable directory"
 fi
 
 # Kill existing session if any
@@ -116,7 +135,7 @@ done
 if ! wait_for_port "SigNoz webhook" "$SIGNOZ_PORT" 30 "$SESSION_PID" \
   || ! wait_for_port "Trivy webhook" "$TRIVY_PORT" 15 "$SESSION_PID"; then
   tmux kill-session -t "$SESSION_NAME" 2>/dev/null || true
-  echo "[start-agent] a webhook channel did not start; check the channel's stderr in the tmux log" >&2
+  echo "[start-agent] a webhook channel did not start; check the channel's lines in ${SRE_LOG_DIR:-/var/log/sre-agent}/channels.log" >&2
   exit 1
 fi
 
