@@ -73,8 +73,12 @@ import { parseApprovers } from "./kedb-approvers.js";
 import { createIncidentLookup } from "./incident-lookup.js";
 import { DEFAULT_SENTINEL_DIR } from "./alert-ticket.js";
 import { createOperatorWait } from "./operator-wait.js";
+import { startChannelLog } from "./channel-log.js";
 
 // -- Configuration (env vars) -------------------------------------------------
+
+// First, so that every later line, the configuration errors included, reaches the log file
+startChannelLog("slack-sre");
 
 /**
  * Read a required env var, or exit with an actionable message. There are no

@@ -65,8 +65,12 @@ import {
 } from "./trivy-slack.js";
 import { extractPresentedToken, isAuthorized, requireWebhookToken } from "./webhook-auth.js";
 import { OperationTimeoutError, withTimeout } from "./with-timeout.js";
+import { startChannelLog } from "./channel-log.js";
 
 // -- Configuration ------------------------------------------------------------
+
+// First, so that every later line, the configuration errors included, reaches the log file
+startChannelLog("trivy-webhook");
 
 const PORT = parseInt(process.env.TRIVY_WEBHOOK_PORT ?? "8790", 10);
 const HOST = requireLoopbackHost(process.env, "TRIVY_WEBHOOK_HOST"); // reached only through Caddy TLS

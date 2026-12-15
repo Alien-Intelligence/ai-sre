@@ -7,6 +7,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// The channels refuse to start without a writable log directory (channel-log.ts)
+const LOG_DIR = mkdtempSync(join(tmpdir(), "sre-webhook-startup-log-"));
 
 const CHANNELS = [
   { script: "channels/signoz-webhook.ts", variable: "SIGNOZ_WEBHOOK_TOKEN" },
@@ -15,7 +21,7 @@ const CHANNELS = [
 
 for (const { script, variable } of CHANNELS) {
   test(`${script} refuses to start without ${variable}`, () => {
-    const env = { ...process.env };
+    const env: Record<string, string | undefined> = { ...process.env, SRE_LOG_DIR: LOG_DIR };
     delete env[variable];
 
     const result = spawnSync(process.execPath, ["--import", "tsx", script], {
@@ -35,7 +41,7 @@ for (const { script, variable } of CHANNELS) {
   for (const host of ["0.0.0.0", ""]) {
     test(`${script} refuses to start with ${hostVariable}=${JSON.stringify(host)}`, () => {
       const result = spawnSync(process.execPath, ["--import", "tsx", script], {
-        env: { ...process.env, [variable]: "a-configured-secret", [hostVariable]: host },
+        env: { ...process.env, SRE_LOG_DIR: LOG_DIR, [variable]: "a-configured-secret", [hostVariable]: host },
         encoding: "utf8",
         timeout: 15_000,
       });
@@ -62,7 +68,7 @@ const TRIVY_ENV = {
 
 function startTrivy(env: Record<string, string | undefined>) {
   return spawnSync(process.execPath, ["--import", "tsx", "channels/trivy-webhook.ts"], {
-    env: { ...process.env, ...env },
+    env: { ...process.env, SRE_LOG_DIR: LOG_DIR, ...env },
     encoding: "utf8",
     timeout: 15_000,
   });
@@ -102,7 +108,7 @@ const SIGNOZ_ENV = {
 
 function startSignoz(env: Record<string, string | undefined>) {
   return spawnSync(process.execPath, ["--import", "tsx", "channels/signoz-webhook.ts"], {
-    env: { ...process.env, ...env },
+    env: { ...process.env, SRE_LOG_DIR: LOG_DIR, ...env },
     encoding: "utf8",
     timeout: 15_000,
   });
@@ -150,7 +156,7 @@ const SLACK_ENV = {
 
 function startSlack(env: Record<string, string | undefined>) {
   return spawnSync(process.execPath, ["--import", "tsx", "channels/slack-sre.ts"], {
-    env: { ...process.env, ...env },
+    env: { ...process.env, SRE_LOG_DIR: LOG_DIR, ...env },
     encoding: "utf8",
     timeout: 15_000,
   });

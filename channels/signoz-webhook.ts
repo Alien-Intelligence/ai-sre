@@ -68,8 +68,12 @@ import { extractPresentedToken, isAuthorized, requireWebhookToken } from "./webh
 import { createWatchdogRestartsReader, DEFAULT_WATCHDOG_LAST_RESTART_PATH, withWatchdogRestarts } from "./watchdog-restarts.js";
 import { createSessionCauseReader, DEFAULT_SESSION_CAUSE_PATH } from "./session-cause.js";
 import { withTimeout } from "./with-timeout.js";
+import { startChannelLog } from "./channel-log.js";
 
 // -- Configuration (env vars, with sensible defaults) -------------------------
+
+// First, so that every later line, the configuration errors included, reaches the log file
+startChannelLog("signoz-webhook");
 
 const PORT = parseInt(process.env.SIGNOZ_WEBHOOK_PORT ?? "8788", 10);
 const HOST = requireLoopbackHost(process.env, "SIGNOZ_WEBHOOK_HOST"); // reached only through Caddy TLS

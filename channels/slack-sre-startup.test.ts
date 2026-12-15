@@ -3,8 +3,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// The channels refuse to start without a writable log directory (channel-log.ts)
+const LOG_DIR = mkdtempSync(join(tmpdir(), "sre-slack-startup-log-"));
 
 const SLACK_ENV = {
+  SRE_LOG_DIR: LOG_DIR,
   SLACK_BOT_TOKEN: "xoxb-test",
   SLACK_APP_TOKEN: "xapp-test",
   SRE_SLACK_CHANNEL: "C0TEST",
