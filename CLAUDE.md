@@ -388,12 +388,15 @@ alerts never called `escalate` at all. These rules exist so that cannot happen a
    **Lowering is held to the label too.** `escalate` reads the alert's own label severity and
    environment from its retained payload (not from your arguments). Escalating below the label
    needs `lowered_from` (the label's severity, it must match) and `lower_reason`, which the
-   operators see in the post. A critical that is prod, or whose `environment` label cannot rule
-   prod out, is never escalated below critical: the tool refuses and posts nothing, so escalate
-   it as critical and say in the message why you doubt it. A critical request never waits on the
+   operators see in the post. A sentinel alert's `page` is a critical and its `ticket` a warning.
+   A critical is lowerable only when its labels prove it is not prod: `environment` dev or staging,
+   or `k8s_cluster_name` exactly `platform-dev` or `data-cluster-dev` (every signal present must say
+   so). Prod, an unknown cluster, or no environment and no cluster label (Falco, Proxy Timeout) is
+   never escalated below critical: the tool refuses and posts nothing, so escalate it as critical
+   and say in the message why you doubt it. A critical request never waits on the
    label read. If the label cannot be read the call is refused (retry); an alert with no retained
    payload (an escalation with no firing alert behind it) stands at your severity and the post
-   says the label is "not verified".
+   says the label is "not verified" (and why).
 3. **Then record it:** `./scripts/incidents.sh mark-escalated --id <incident id>`. The CLI refuses
    `escalated` unless the tool's records show the page: a live escalation of that fingerprint
    that you called `escalate` for in the last 120 min. `--escalation-of <fingerprint>` instead

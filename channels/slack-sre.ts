@@ -46,7 +46,8 @@ import {
   supersedeOlderThan,
 } from "./escalation-store.js";
 import { createAlertLabelLookup } from "./alert-labels.js";
-import { createEscalator, parseEscalateArgs, type EscalateOutcome, type EscalateRefusal } from "./escalator.js";
+import { runEscalateTool } from "./escalate-tool.js";
+import { createEscalator } from "./escalator.js";
 import { dueNag, type NagSettings } from "./escalation-nag.js";
 import { loadFiringSnapshot } from "./alert-firing-state.js";
 import { buildEscalationDigest, createDigestClock, type UnrecordedReport } from "./escalation-digest.js";
@@ -59,7 +60,6 @@ import { slackPermalink } from "./kedb-approval.js";
 import { createSlackPostClient, createSlackPoster, describePostFailure, SlackPostRejected } from "./slack-poster.js";
 import { withTimeout } from "./with-timeout.js";
 import { normalizeReplyText } from "./slack-text.js";
-import { isTrivyEscalation, TRIVY_ESCALATION_REFUSED } from "./escalation-policy.js";
 import {
   loadOperatorConfig,
   operatorMentions,
@@ -361,38 +361,6 @@ const escalator = createEscalator({
   threadLink,
   staleAfter: { criticalMs: ESCALATION_STALE_CRITICAL_MS, otherMs: ESCALATION_STALE_OTHER_MS },
 });
-
-/** The escalate tool's answer, worded so the agent knows what the operators saw. */
-function describeEscalation(outcome: EscalateOutcome | EscalateRefusal): { text: string; isError: boolean } {
-  if (outcome.kind === "refused") return { text: outcome.reason, isError: true };
-  const thread = JSON.stringify({ channel: outcome.channel, thread_ts: outcome.ts });
-  if (outcome.kind === "posted") {
-    const how = outcome.recovered ? "an earlier attempt that timed out had landed; adopted it" : "posted a new top-level escalation";
-    const replaced = outcome.superseded
-      ? `, re-paging and superseding the waiting thread ${outcome.superseded.ts} (${outcome.superseded.reason}); a reply in either acknowledges`
-      : "";
-    return { text: `escalated: ${how}${replaced}. Post updates in ${thread} with the reply tool.`, isError: false };
-  }
-  switch (outcome.page.status) {
-    case "not_needed":
-      return {
-        text: `already escalated and still waiting for the team, so nothing new was posted; post updates in that thread with the reply tool: ${thread}`,
-        isError: false,
-      };
-    case "sent":
-      return {
-        text: `already escalated and still waiting: your message was posted in that thread with every operator mentioned and broadcast to the channel. Post updates there with the reply tool: ${thread}`,
-        isError: false,
-      };
-    case "failed":
-      return {
-        text:
-          `the escalation thread is waiting, but paging the operators in it failed: ${outcome.page.reason}. ` +
-          `Call escalate again to retry the page (it can repeat a page, never a thread): ${thread}`,
-        isError: true,
-      };
-  }
-}
 
 // -- Operator wait: receipt acknowledgement and follow-up ----------------------
 //
@@ -727,7 +695,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
             description:
               "Severity of the impact: 'critical' @-mentions every operator. May be above the alert's label severity " +
               "(a prod warning that is user-facing impact or the cause of an outage: pass raised_from and raise_reason). " +
-              "Below the label it needs lowered_from and lower_reason; a prod critical is never escalated below critical (the tool refuses it). " +
+              "Below the label (page = critical, ticket = warning) it needs lowered_from and lower_reason; a critical that is not provably non-prod is never escalated below critical (the tool refuses it). " +
               "The label is read from the alert, not from you.",
           },
           raised_from: {
@@ -829,36 +797,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
   }
 
-  if (name === "escalate") {
-    const parsed = parseEscalateArgs(args);
-    if ("error" in parsed) {
-      return { content: [{ type: "text" as const, text: parsed.error }], isError: true };
-    }
-    const { request } = parsed;
-
-    // Trivy findings are posted, and paged at most once, by the Trivy channel itself
-    if (isTrivyEscalation(request.alertFingerprint)) {
-      console.error(`[slack-sre] refused a Trivy escalation from the agent: ${request.alertFingerprint} (${request.alertName})`);
-      return {
-        content: [{ type: "text" as const, text: TRIVY_ESCALATION_REFUSED }],
-        isError: true,
-      };
-    }
-
-    try {
-      const outcome = await escalator.escalate(request);
-      const answer = describeEscalation(outcome);
-      console.error(`[slack-sre] escalate ${request.alertFingerprint} (${request.alertName}, ${request.severity}): ${answer.text}`);
-      return { content: [{ type: "text" as const, text: answer.text }], isError: answer.isError };
-    } catch (err) {
-      const text =
-        err instanceof SlackPostRejected
-          ? `escalation failed, nothing was posted: ${err.message}`
-          : `escalation outcome unknown: ${describePostFailure(err)}. Calling escalate again for this fingerprint is ` +
-            `safe: it checks the channel first and never posts a second thread.`;
-      return { content: [{ type: "text" as const, text }], isError: true };
-    }
-  }
+  if (name === "escalate") return runEscalateTool(args, { escalator, log: (line) => console.error(line) });
 
   if (name === "resolve_escalation") {
     const { alert_fingerprint, resolution_message } = args as {

@@ -43,6 +43,7 @@
 //   cannot lower anything, and a page must not wait on a disk read.
 
 import { z } from "zod";
+import { labelSeverity, type AlertLabels, type LabelsOf } from "./alert-labels.js";
 import { compareSeverity, SEVERITIES, type Escalation, type Severity } from "./escalation-store.js";
 import { describePostFailure, SlackPostRejected, type SlackPoster } from "./slack-poster.js";
 import { escapeSlackText } from "./slack-text.js";
@@ -63,18 +64,9 @@ export interface EscalateRequest {
   raisedFrom: { severity: Severity; reason: string } | undefined;
   /** The alert's label severity, when the agent escalated below it. `severity` is then the lowered one. */
   loweredFrom: { severity: Severity; reason: string } | undefined;
-  /** Set by the escalator: the alert's label could not be checked, so the post says so. */
-  labelUnverified?: boolean;
+  /** Set by the escalator when the alert's label could not be checked: what the post says about it. */
+  labelNote?: string;
 }
-
-/** What an alert's labels say, as the escalator reads them: raw strings, normalised here. */
-export interface AlertLabels {
-  severity?: string;
-  environment?: string;
-}
-
-/** The labels of the newest firing retained for a fingerprint, or undefined when none is retained. Rejects on a read failure. */
-export type LabelsOf = (alertFingerprint: string) => Promise<AlertLabels | undefined>;
 
 /** The escalation was refused: the reason is worded for the agent, and nothing was posted. */
 export interface EscalateRefusal {
@@ -219,22 +211,31 @@ export function parseEscalateArgs(args: unknown): { request: EscalateRequest } |
   };
 }
 
-function parseSeverity(value: string | undefined): Severity | undefined {
-  const normalised = value?.trim().toLowerCase();
-  return SEVERITIES.find((severity) => severity === normalised);
-}
-
-const PROD_LABELS = new Set(["prod", "production"]);
-const NON_PROD_LABELS = new Set(["dev", "staging"]);
+const PROD_ENVIRONMENTS = new Set(["prod", "production"]);
+const NON_PROD_ENVIRONMENTS = new Set(["dev", "staging"]);
+/**
+ * The k8s_cluster_name values known to be non-prod, matched exactly (never by substring: the prod
+ * planes are data-cluster-alien-hosted and data-cluster-biorxiv, with no "prod" in their names).
+ * Only names that are real cluster names: platform-dev (k8s-charts environments/dev/infrastructure/
+ * config.yaml clusterName) and data-cluster-dev (sentinel catalog/planes.yaml, the dev plane). Staging
+ * runs inside the prod clusters, so it has no cluster name of its own to list.
+ */
+const NON_PROD_CLUSTERS = new Set(["platform-dev", "data-cluster-dev"]);
 
 /**
- * Whether an alert is provably not prod: its label says dev or staging, and the session's own
- * environment argument does not say prod. An absent or unrecognised label proves nothing.
+ * Whether an alert is provably not prod, failing closed. Every signal it carries must say non-prod
+ * (an `environment` label of dev or staging, a `k8s_cluster_name` on the non-prod list) and there
+ * must be one at least; an alert with neither, an unknown value, or two that disagree is not. The
+ * session's own environment argument can only add prod, never remove it.
  */
-function provablyNotProd(labelEnvironment: string | undefined, requestedEnvironment: Environment): boolean {
-  const label = labelEnvironment?.trim().toLowerCase();
-  if (label === undefined || PROD_LABELS.has(label) || !NON_PROD_LABELS.has(label)) return false;
-  return requestedEnvironment !== "prod";
+function provablyNotProd(labels: AlertLabels, requestedEnvironment: Environment): boolean {
+  if (requestedEnvironment === "prod") return false;
+  const environment = labels.environment?.trim().toLowerCase();
+  const cluster = labels.cluster?.trim();
+  if (environment === undefined && cluster === undefined) return false;
+  if (environment !== undefined && (PROD_ENVIRONMENTS.has(environment) || !NON_PROD_ENVIRONMENTS.has(environment))) return false;
+  if (cluster !== undefined && !NON_PROD_CLUSTERS.has(cluster)) return false;
+  return true;
 }
 
 function formatAge(ms: number): string {
@@ -255,11 +256,11 @@ interface Replacing {
 
 /** The severity line(s) beyond the plain one: a raise, a lower, or the note that the label was not checked. */
 function severityNotes(request: EscalateRequest): string {
-  const { raisedFrom, loweredFrom, labelUnverified } = request;
+  const { raisedFrom, loweredFrom, labelNote } = request;
   return (
     (raisedFrom ? `*Severity raised from ${raisedFrom.severity}:* ${raisedFrom.reason}\n` : "") +
     (loweredFrom ? `*Severity lowered from ${loweredFrom.severity}:* ${loweredFrom.reason}\n` : "") +
-    (labelUnverified ? "*Label severity:* not verified (no firing alert is recorded for this fingerprint)\n" : "")
+    (labelNote ? `*Label severity:* not verified (${labelNote})\n` : "")
   );
 }
 
@@ -437,8 +438,13 @@ export function createEscalator(deps: EscalatorDeps): Escalator {
           `so an escalation below critical cannot be checked against it. Retry, or escalate as critical if the impact is critical.`
       );
     }
-    const label = parseSeverity(labels?.severity);
-    if (labels === undefined || label === undefined) return { request: { ...request, labelUnverified: true } };
+    if (labels === undefined) return { request: { ...request, labelNote: "no firing alert is recorded for this fingerprint" } };
+    const label = labelSeverity(labels.severity);
+    if (label === undefined) {
+      const raw = escapeSlackText((labels.severity ?? "").slice(0, 40));
+      const note = labels.severity === undefined ? "the alert has no severity label" : `the alert's severity label "${raw}" is not one this tool compares`;
+      return { request: { ...request, labelNote: note } };
+    }
 
     if (request.loweredFrom && request.loweredFrom.severity !== label) {
       return refuse(`lowered_from is ${request.loweredFrom.severity} but the alert's label severity is ${label}. Pass lowered_from ${label}.`);
@@ -448,10 +454,11 @@ export function createEscalator(deps: EscalatorDeps): Escalator {
     }
     if (compareSeverity(request.severity, label) >= 0) return { request };
 
-    if (label === "critical" && !provablyNotProd(labels.environment, request.environment)) {
+    if (label === "critical" && !provablyNotProd(labels, request.environment)) {
       return refuse(
-        `${request.alertFingerprint} is labelled critical and is prod, or its environment label (${JSON.stringify(labels.environment ?? null)}) ` +
-          `cannot rule prod out: a prod critical is never escalated below critical. Escalate it as critical; if you believe it is not an outage, ` +
+        `${request.alertFingerprint} is a critical (label severity ${JSON.stringify(labels.severity)}) that is prod or cannot be shown not to be ` +
+          `(environment label ${JSON.stringify(labels.environment ?? null)}, k8s_cluster_name ${JSON.stringify(labels.cluster ?? null)}): ` +
+          `a prod critical is never escalated below critical. Escalate it as critical; if you believe it is not an outage, ` +
           `say so in the message and let the operators decide.`
       );
     }

@@ -15,7 +15,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { escalationsForThread, type Escalation } from "./escalation-store.js";
-import { createEscalator, fingerprintMarker, parseEscalateArgs, type AlertLabels, type EscalateRequest } from "./escalator.js";
+import type { AlertLabels } from "./alert-labels.js";
+import { createEscalator, fingerprintMarker, parseEscalateArgs, type EscalateRequest } from "./escalator.js";
 import { SlackPostRejected, type SlackMessage, type SlackPoster } from "./slack-poster.js";
 import { OperationTimeoutError } from "./with-timeout.js";
 
@@ -630,16 +631,88 @@ test("an alert with no retained payload is escalated at the session's severity a
   const outcome = await h.escalator.escalate(request({ severity: "warning", environment: "dev" }));
 
   assert.equal(outcome.kind, "posted");
-  assert.match(h.posts[0].text, /Label severity:\* not verified/);
+  assert.match(h.posts[0].text, /Label severity:\* not verified \(no firing alert is recorded for this fingerprint\)/);
 });
 
-test("a label severity outside critical, warning and info is unverified, not a refusal", async () => {
-  const h = harness({ labels: { severity: "ticket", environment: "dev" } });
+test("a severity label the tool cannot compare is unverified, worded as such, not a refusal", async () => {
+  const h = harness({ labels: { severity: "sev1", environment: "dev" } });
 
   const outcome = await h.escalator.escalate(request({ severity: "info", environment: "dev" }));
 
   assert.equal(outcome.kind, "posted");
-  assert.match(h.posts[0].text, /Label severity:\* not verified/);
+  assert.match(h.posts[0].text, /Label severity:\* not verified \(the alert's severity label "sev1" is not one this tool compares\)/);
+  assert.doesNotMatch(h.posts[0].text, /no firing alert/);
+});
+
+// -- The labels real alerts carry (measured on the live bot's retained payloads, 2026-12-15) ----
+//
+// Sentinel-class alerts carry severity page/ticket, not critical/warning; the legacy criticals
+// carry no `environment`, only k8s_cluster_name, and some carry neither.
+
+test("a page alert is a critical: escalated as warning without lowered_from it is refused, as critical it pages", async () => {
+  const h = harness({ labels: { severity: "page", cluster: "data-cluster-dev" } });
+
+  const lowered = await h.escalator.escalate(request({ severity: "warning", environment: "dev" }));
+  const paged = await h.escalator.escalate(request({ severity: "critical", environment: "dev" }));
+
+  assert.equal(lowered.kind, "refused");
+  assert.match(lowered.kind === "refused" ? lowered.reason : "", /lowered_from critical/);
+  assert.equal(paged.kind, "posted");
+  assert.equal(h.posts.length, 1);
+  assert.match(h.posts[0].text, /<@U1> <@U2>/);
+});
+
+test("a ticket alert is a warning: escalated as info needs lowered_from warning", async () => {
+  const h = harness({ labels: { severity: "ticket", cluster: "platform-prod" } });
+
+  const silent = await h.escalator.escalate(request({ severity: "info" }));
+  const declared = await h.escalator.escalate(request({ severity: "info", loweredFrom: { severity: "warning", reason: "known flap" } }));
+
+  assert.equal(silent.kind, "refused");
+  assert.equal(declared.kind, "posted");
+});
+
+test("a data-cluster-dev critical (WAL archiving shape) can be lowered with lowered_from and lower_reason", async () => {
+  const h = harness({ labels: { severity: "critical", cluster: "data-cluster-dev" } });
+
+  const outcome = await h.escalator.escalate(request({ severity: "warning", environment: "dev", loweredFrom: LOWERED }));
+
+  assert.equal(outcome.kind, "posted");
+  assert.doesNotMatch(h.posts[0].text, /<@U1>/);
+});
+
+test("a platform-prod critical (ArgoCD App Degraded shape) cannot be lowered", async () => {
+  const h = harness({ labels: { severity: "critical", cluster: "platform-prod" } });
+
+  const outcome = await h.escalator.escalate(request({ severity: "warning", environment: "dev", loweredFrom: LOWERED }));
+
+  assert.equal(outcome.kind, "refused");
+  assert.equal(h.posts.length, 0);
+});
+
+test("a critical with no environment and no cluster label (Falco, Proxy Timeout shape) cannot be lowered", async () => {
+  const h = harness({ labels: { severity: "critical" } });
+
+  const outcome = await h.escalator.escalate(request({ severity: "warning", environment: "dev", loweredFrom: LOWERED }));
+
+  assert.equal(outcome.kind, "refused");
+  assert.equal(h.posts.length, 0);
+});
+
+test("the cluster is matched exactly: a name that merely contains a dev name, and the prod planes, are not non-prod", async () => {
+  for (const cluster of ["platform-dev-2", "my-platform-dev", "data-cluster-alien-hosted", "data-cluster-biorxiv", "platform-staging", "data-cluster-dev-signoz"]) {
+    const h = harness({ labels: { severity: "critical", cluster } });
+    const outcome = await h.escalator.escalate(request({ severity: "warning", environment: "dev", loweredFrom: LOWERED }));
+    assert.equal(outcome.kind, "refused", cluster);
+  }
+});
+
+test("an environment label and a cluster label that disagree are not provably non-prod", async () => {
+  const h = harness({ labels: { severity: "critical", environment: "dev", cluster: "platform-prod" } });
+
+  const outcome = await h.escalator.escalate(request({ severity: "warning", environment: "dev", loweredFrom: LOWERED }));
+
+  assert.equal(outcome.kind, "refused");
 });
 
 test("when the label cannot be read the escalation below critical is refused, not guessed", async () => {

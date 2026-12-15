@@ -8,8 +8,30 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fingerprintDir } from "./alert-payload-store.js";
-import type { AlertLabels, LabelsOf } from "./escalator.js";
+import { SEVERITIES, type Severity } from "./escalation-store.js";
 import { withTimeout } from "./with-timeout.js";
+
+/** What an alert's labels say, raw: `severity` and `environment` as written, `cluster` from `k8s_cluster_name`. */
+export interface AlertLabels {
+  severity?: string;
+  environment?: string;
+  cluster?: string;
+}
+
+/** The labels of the newest firing retained for a fingerprint, or undefined when none is retained. Rejects on a read failure. */
+export type LabelsOf = (alertFingerprint: string) => Promise<AlertLabels | undefined>;
+
+/**
+ * The escalation severity a label severity stands for. Sentinel-class alerts carry `page` and
+ * `ticket` (2 and 14 of the 41 payloads retained on the live bot on 2026-12-15), not critical and
+ * warning: a page is a critical, a ticket a warning. Anything else is not comparable.
+ */
+export function labelSeverity(raw: string | undefined): Severity | undefined {
+  const value = raw?.trim().toLowerCase();
+  if (value === "page") return "critical";
+  if (value === "ticket") return "warning";
+  return SEVERITIES.find((severity) => severity === value);
+}
 
 export interface AlertLabelLookupOptions {
   /** The payload store's directory (<data>/alert-payloads). */
@@ -50,7 +72,7 @@ export function createAlertLabelLookup(options: AlertLabelLookupOptions): Labels
     const labels = typeof alert === "object" && alert !== null && "labels" in alert ? alert.labels : undefined;
     if (typeof labels !== "object" || labels === null) throw new Error(`${newest} holds no alert labels`);
     const raw = labels as Record<string, unknown>;
-    return { severity: labelOf(raw, "severity"), environment: labelOf(raw, "environment") };
+    return { severity: labelOf(raw, "severity"), environment: labelOf(raw, "environment"), cluster: labelOf(raw, "k8s_cluster_name") };
   }
 
   return (fingerprint) => withTimeout(read(fingerprint), timeoutMs, "reading the retained alert labels");
