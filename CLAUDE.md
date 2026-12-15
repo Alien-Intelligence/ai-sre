@@ -360,7 +360,7 @@ can approve one, and the channel handles their `yes`/`no` itself. See "Learning 
 3. **Page deliberately.** The `escalate` tool @-mentions every operator when severity is
    `critical` and stays quiet otherwise. That is the intended behaviour — do not add your
    own `<@...>` mentions to warning or info messages to get attention faster. Severity is the
-   impact's, not the label's: see "Every real prod critical is paged".
+   impact's, not the label's, and never silently below it: see "Every real prod critical is paged".
 
 4. **Assume a cold reader.** Someone opening the thread hours later should understand
    what broke, what you checked, and what you need — without scrolling back.
@@ -385,6 +385,15 @@ alerts never called `escalate` at all. These rules exist so that cannot happen a
    of an outage, is critical: "disk at 98%, cause of the read-only outage" is critical whatever
    the rule's label says. Pass `severity: "critical"`, `raised_from: "warning"` and a
    `raise_reason` saying what the impact is. Never raise for a warning without impact.
+   **Lowering is held to the label too.** `escalate` reads the alert's own label severity and
+   environment from its retained payload (not from your arguments). Escalating below the label
+   needs `lowered_from` (the label's severity, it must match) and `lower_reason`, which the
+   operators see in the post. A critical that is prod, or whose `environment` label cannot rule
+   prod out, is never escalated below critical: the tool refuses and posts nothing, so escalate
+   it as critical and say in the message why you doubt it. A critical request never waits on the
+   label read. If the label cannot be read the call is refused (retry); an alert with no retained
+   payload (an escalation with no firing alert behind it) stands at your severity and the post
+   says the label is "not verified".
 3. **Then record it:** `./scripts/incidents.sh mark-escalated --id <incident id>`. The CLI refuses
    `escalated` unless the tool's records show the page: a live escalation of that fingerprint
    that you called `escalate` for in the last 120 min. `--escalation-of <fingerprint>` instead

@@ -27,6 +27,20 @@
 // first looks for it in the channel's recent history: found, it adopts that thread; not
 // found, it posts; history unreadable, it refuses rather than guess. Broadcast pages never
 // carry the fingerprint line, so that lookup cannot mistake one for an escalation.
+//
+// The severity is the session's to choose above the alert's label, never below it unseen. On
+// 2026-12-15 a critical-labelled alert was escalated as a warning: no mention, no nag, the page
+// lost. So below critical, escalate reads the alert's label severity and environment from its
+// retained payload (the `labelsOf` dependency) and enforces:
+// - below the label needs lowered_from (the label's severity) and lower_reason, shown in the post;
+// - a critical alert that is prod, or whose environment label cannot rule prod out, is never
+//   lowered: the session's own `environment` argument can only make this stricter;
+// - the label unreadable (an I/O error) refuses, like the history lookup: no guess;
+// - no retained payload, or a severity label that is not critical/warning/info, cannot be
+//   checked: that is an escalation with no firing alert behind it (an operator's question, an
+//   issue found by hand), so it stands at the session's severity and the post says the label
+//   is not verified, so the operators see it. A critical request never reads the label: it
+//   cannot lower anything, and a page must not wait on a disk read.
 
 import { z } from "zod";
 import { compareSeverity, SEVERITIES, type Escalation, type Severity } from "./escalation-store.js";
@@ -47,6 +61,25 @@ export interface EscalateRequest {
    * user-facing impact ("disk at 98%, cause of the read-only outage") is escalated as critical.
    */
   raisedFrom: { severity: Severity; reason: string } | undefined;
+  /** The alert's label severity, when the agent escalated below it. `severity` is then the lowered one. */
+  loweredFrom: { severity: Severity; reason: string } | undefined;
+  /** Set by the escalator: the alert's label could not be checked, so the post says so. */
+  labelUnverified?: boolean;
+}
+
+/** What an alert's labels say, as the escalator reads them: raw strings, normalised here. */
+export interface AlertLabels {
+  severity?: string;
+  environment?: string;
+}
+
+/** The labels of the newest firing retained for a fingerprint, or undefined when none is retained. Rejects on a read failure. */
+export type LabelsOf = (alertFingerprint: string) => Promise<AlertLabels | undefined>;
+
+/** The escalation was refused: the reason is worded for the agent, and nothing was posted. */
+export interface EscalateRefusal {
+  kind: "refused";
+  reason: string;
 }
 
 /** What joining a waiting thread did about paging. */
@@ -87,6 +120,8 @@ export interface EscalatorDeps {
   persist: () => void;
   /** Bounded, single-attempt Slack posting. */
   poster: SlackPoster;
+  /** The alert's labels from its retained payload, to hold an escalation below critical to its label. */
+  labelsOf: LabelsOf;
   /** The bot's own user id, whose messages the history lookup matches. */
   botUserId: () => string;
   /** Marks a thread as the agent's, so replies in it reach the session. */
@@ -102,8 +137,9 @@ export interface Escalator {
    * Rejects when Slack could not be posted to, or when an earlier post's outcome is unknown
    * and cannot be checked; the tool handler turns that into an error result. A failed page
    * into a waiting thread does not reject: the thread stands, and the outcome says so.
+   * Resolves `refused` when the request breaks the label rule above: nothing was posted.
    */
-  escalate(request: EscalateRequest): Promise<EscalateOutcome>;
+  escalate(request: EscalateRequest): Promise<EscalateOutcome | EscalateRefusal>;
 }
 
 /** The line that identifies an escalation's thread in the channel history. */
@@ -123,11 +159,15 @@ const ARGS = z.object({
   message: z.string().trim().min(1),
   raised_from: z.enum(SEVERITIES).optional(),
   raise_reason: z.string().trim().min(1).optional(),
+  lowered_from: z.enum(SEVERITIES).optional(),
+  lower_reason: z.string().trim().min(1).optional(),
 });
 
 /**
  * The escalate tool's arguments as a request, or why they are refused, worded for the agent.
- * A raised severity must say what it was raised from and why, and must actually be higher.
+ * A raised severity must say what it was raised from and why, and must actually be higher; a
+ * lowered one the same, below the label it was lowered from. Whether those claims match the
+ * alert's real label is checked in `escalate`, which can read it.
  */
 export function parseEscalateArgs(args: unknown): { request: EscalateRequest } | { error: string } {
   const parsed = ARGS.safeParse(args);
@@ -135,7 +175,7 @@ export function parseEscalateArgs(args: unknown): { request: EscalateRequest } |
     const problems = parsed.error.issues.map((i) => `${i.path.join(".") || "arguments"}: ${i.message}`).join("; ");
     return { error: `escalate refused, nothing was posted: ${problems}` };
   }
-  const { alert_fingerprint, alert_name, severity, environment, message, raised_from, raise_reason } = parsed.data;
+  const { alert_fingerprint, alert_name, severity, environment, message, raised_from, raise_reason, lowered_from, lower_reason } = parsed.data;
 
   if ((raised_from === undefined) !== (raise_reason === undefined)) {
     return {
@@ -150,6 +190,22 @@ export function parseEscalateArgs(args: unknown): { request: EscalateRequest } |
     };
   }
 
+  if ((lowered_from === undefined) !== (lower_reason === undefined)) {
+    return {
+      error:
+        "escalate refused, nothing was posted: lowered_from and lower_reason go together. Pass both when you escalate " +
+        "below the alert's label severity (lowered_from is that label, lower_reason says why it deserves less), or neither.",
+    };
+  }
+  if (lowered_from !== undefined && raised_from !== undefined) {
+    return { error: "escalate refused, nothing was posted: a request is either raise or lower: pass the raise fields or the lower fields, not both." };
+  }
+  if (lowered_from !== undefined && compareSeverity(lowered_from, severity) <= 0) {
+    return {
+      error: `escalate refused, nothing was posted: lowered_from ${lowered_from} is not above severity ${severity}. Omit both lower fields when you keep the alert's severity.`,
+    };
+  }
+
   return {
     request: {
       alertFingerprint: alert_fingerprint,
@@ -158,8 +214,27 @@ export function parseEscalateArgs(args: unknown): { request: EscalateRequest } |
       environment,
       message,
       raisedFrom: raised_from === undefined || raise_reason === undefined ? undefined : { severity: raised_from, reason: raise_reason },
+      loweredFrom: lowered_from === undefined || lower_reason === undefined ? undefined : { severity: lowered_from, reason: lower_reason },
     },
   };
+}
+
+function parseSeverity(value: string | undefined): Severity | undefined {
+  const normalised = value?.trim().toLowerCase();
+  return SEVERITIES.find((severity) => severity === normalised);
+}
+
+const PROD_LABELS = new Set(["prod", "production"]);
+const NON_PROD_LABELS = new Set(["dev", "staging"]);
+
+/**
+ * Whether an alert is provably not prod: its label says dev or staging, and the session's own
+ * environment argument does not say prod. An absent or unrecognised label proves nothing.
+ */
+function provablyNotProd(labelEnvironment: string | undefined, requestedEnvironment: Environment): boolean {
+  const label = labelEnvironment?.trim().toLowerCase();
+  if (label === undefined || PROD_LABELS.has(label) || !NON_PROD_LABELS.has(label)) return false;
+  return requestedEnvironment !== "prod";
 }
 
 function formatAge(ms: number): string {
@@ -178,11 +253,20 @@ interface Replacing {
   reason: string;
 }
 
+/** The severity line(s) beyond the plain one: a raise, a lower, or the note that the label was not checked. */
+function severityNotes(request: EscalateRequest): string {
+  const { raisedFrom, loweredFrom, labelUnverified } = request;
+  return (
+    (raisedFrom ? `*Severity raised from ${raisedFrom.severity}:* ${raisedFrom.reason}\n` : "") +
+    (loweredFrom ? `*Severity lowered from ${loweredFrom.severity}:* ${loweredFrom.reason}\n` : "") +
+    (labelUnverified ? "*Label severity:* not verified (no firing alert is recorded for this fingerprint)\n" : "")
+  );
+}
+
 function escalationText(request: EscalateRequest, operatorMentions: string, repage: { reason: string; link: string } | undefined): string {
-  const { alertName, severity, environment, message, raisedFrom } = request;
+  const { alertName, severity, environment, message } = request;
   // Only critical alerts page the whole team — warnings and info post quietly.
   const page = severity === "critical" ? `${operatorMentions}\n` : "";
-  const raised = raisedFrom ? `*Severity raised from ${raisedFrom.severity}:* ${raisedFrom.reason}\n` : "";
   const repaged = repage
     ? `*Re-paged:* ${repage.reason}. Earlier thread: <${repage.link}|here>; a reply in either thread acknowledges.\n`
     : "";
@@ -192,7 +276,7 @@ function escalationText(request: EscalateRequest, operatorMentions: string, repa
     page +
     `\n*Alert:* ${alertName}\n` +
     `*Severity:* ${severity}\n` +
-    raised +
+    severityNotes(request) +
     `*Environment:* ${environment}\n` +
     repaged +
     `\n${message}\n\n` +
@@ -203,9 +287,9 @@ function escalationText(request: EscalateRequest, operatorMentions: string, repa
 
 /** The page a prod critical posts into the waiting thread it joins. No fingerprint line. */
 function threadPageText(request: EscalateRequest, operatorMentions: string): string {
-  const raised = request.raisedFrom ? `\n*Severity raised from ${request.raisedFrom.severity}:* ${request.raisedFrom.reason}` : "";
+  const notes = severityNotes(request);
   return (
-    `${operatorMentions} :rotating_light: *Still critical* [${request.environment.toUpperCase()}] — *${request.alertName}*${raised}\n\n` +
+    `${operatorMentions} :rotating_light: *Still critical* [${request.environment.toUpperCase()}] — *${request.alertName}*${notes === "" ? "" : `\n${notes.trimEnd()}`}\n\n` +
     `${request.message}\n\n` +
     `_Reply in this thread to acknowledge._`
   );
@@ -221,7 +305,7 @@ function hasThread(record: Escalation): record is ThreadedEscalation {
 }
 
 export function createEscalator(deps: EscalatorDeps): Escalator {
-  const { channel, operatorMentions, escalations, persist, poster, botUserId, rememberThread, threadLink, staleAfter, now = Date.now } = deps;
+  const { channel, operatorMentions, escalations, persist, poster, labelsOf, botUserId, rememberThread, threadLink, staleAfter, now = Date.now } = deps;
   // fingerprint → the escalation in flight, so two concurrent calls cannot both post
   const inFlight = new Map<string, Promise<EscalateOutcome>>();
   // fingerprint → when a post whose outcome is unknown was attempted
@@ -338,8 +422,53 @@ export function createEscalator(deps: EscalatorDeps): Escalator {
     return postNew(request, { record: previous, reason });
   }
 
+  /** Holds an escalation below critical to its alert's label; the request to post, or why it is refused. */
+  async function checkAgainstLabel(request: EscalateRequest): Promise<{ request: EscalateRequest } | EscalateRefusal> {
+    // A critical request cannot be a lowering, and must never wait on the label read
+    if (request.severity === "critical") return { request };
+    const refuse = (reason: string): EscalateRefusal => ({ kind: "refused", reason: `escalate refused, nothing was posted: ${reason}` });
+
+    let labels: AlertLabels | undefined;
+    try {
+      labels = await labelsOf(request.alertFingerprint);
+    } catch (err) {
+      return refuse(
+        `the label severity of ${request.alertFingerprint} could not be read (${err instanceof Error ? err.message : String(err)}), ` +
+          `so an escalation below critical cannot be checked against it. Retry, or escalate as critical if the impact is critical.`
+      );
+    }
+    const label = parseSeverity(labels?.severity);
+    if (labels === undefined || label === undefined) return { request: { ...request, labelUnverified: true } };
+
+    if (request.loweredFrom && request.loweredFrom.severity !== label) {
+      return refuse(`lowered_from is ${request.loweredFrom.severity} but the alert's label severity is ${label}. Pass lowered_from ${label}.`);
+    }
+    if (request.raisedFrom && request.raisedFrom.severity !== label) {
+      return refuse(`raised_from is ${request.raisedFrom.severity} but the alert's label severity is ${label}. Pass raised_from ${label}.`);
+    }
+    if (compareSeverity(request.severity, label) >= 0) return { request };
+
+    if (label === "critical" && !provablyNotProd(labels.environment, request.environment)) {
+      return refuse(
+        `${request.alertFingerprint} is labelled critical and is prod, or its environment label (${JSON.stringify(labels.environment ?? null)}) ` +
+          `cannot rule prod out: a prod critical is never escalated below critical. Escalate it as critical; if you believe it is not an outage, ` +
+          `say so in the message and let the operators decide.`
+      );
+    }
+    if (request.loweredFrom === undefined) {
+      return refuse(
+        `the alert's label severity is ${label}, and you escalated it as ${request.severity}. To lower an alert, pass lowered_from ${label} ` +
+          `and lower_reason (why it deserves less than its label). Otherwise escalate it as ${label}.`
+      );
+    }
+    return { request };
+  }
+
   return {
-    async escalate(request) {
+    async escalate(asked) {
+      const checked = await checkAgainstLabel(asked);
+      if ("kind" in checked) return checked;
+      const { request } = checked;
       const pending = inFlight.get(request.alertFingerprint);
       if (pending) {
         // The call in flight posts, or pages, for both

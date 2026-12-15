@@ -45,7 +45,8 @@ import {
   SUPERSEDE_AFTER_MS,
   supersedeOlderThan,
 } from "./escalation-store.js";
-import { createEscalator, parseEscalateArgs, type EscalateOutcome } from "./escalator.js";
+import { createAlertLabelLookup } from "./alert-labels.js";
+import { createEscalator, parseEscalateArgs, type EscalateOutcome, type EscalateRefusal } from "./escalator.js";
 import { dueNag, type NagSettings } from "./escalation-nag.js";
 import { loadFiringSnapshot } from "./alert-firing-state.js";
 import { buildEscalationDigest, createDigestClock, type UnrecordedReport } from "./escalation-digest.js";
@@ -361,6 +362,9 @@ function threadLink(channel: string, ts: string): string {
   return slackPermalink(SLACK_TEAM_URL, channel, ts);
 }
 
+// Bound on reading an alert's retained labels for the escalate tool (escalator.ts).
+const ESCALATION_LABEL_READ_TIMEOUT_MS = 5 * 1000;
+
 // One top-level thread per waiting escalation, re-paged when it goes stale; see escalator.ts.
 const escalator = createEscalator({
   channel: SRE_SLACK_CHANNEL,
@@ -368,6 +372,8 @@ const escalator = createEscalator({
   escalations: activeEscalations,
   persist: persistEscalations,
   poster: slackPoster,
+  // The label an escalation below critical is held to; signoz-webhook retains it (alert-payload-store.ts)
+  labelsOf: createAlertLabelLookup({ payloadDir: join(DATA_DIR, "alert-payloads"), timeoutMs: ESCALATION_LABEL_READ_TIMEOUT_MS }),
   botUserId: () => BOT_USER_ID,
   rememberThread: (ts) => threadOwnership.remember(ts),
   threadLink,
@@ -375,7 +381,8 @@ const escalator = createEscalator({
 });
 
 /** The escalate tool's answer, worded so the agent knows what the operators saw. */
-function describeEscalation(outcome: EscalateOutcome): { text: string; isError: boolean } {
+function describeEscalation(outcome: EscalateOutcome | EscalateRefusal): { text: string; isError: boolean } {
+  if (outcome.kind === "refused") return { text: outcome.reason, isError: true };
   const thread = JSON.stringify({ channel: outcome.channel, thread_ts: outcome.ts });
   if (outcome.kind === "posted") {
     const how = outcome.recovered ? "an earlier attempt that timed out had landed; adopted it" : "posted a new top-level escalation";
@@ -736,8 +743,10 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "string",
             enum: ["critical", "warning", "info"],
             description:
-              "Severity of the impact, which may be above the alert's label: 'critical' @-mentions every operator. " +
-              "Use critical for a prod warning that is user-facing impact or the cause of an outage, with raised_from and raise_reason.",
+              "Severity of the impact: 'critical' @-mentions every operator. May be above the alert's label severity " +
+              "(a prod warning that is user-facing impact or the cause of an outage: pass raised_from and raise_reason). " +
+              "Below the label it needs lowered_from and lower_reason; a prod critical is never escalated below critical (the tool refuses it). " +
+              "The label is read from the alert, not from you.",
           },
           raised_from: {
             type: "string",
@@ -747,6 +756,15 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           raise_reason: {
             type: "string",
             description: "Why the impact is worse than the label, e.g. 'disk at 98%, cause of the read-only Postgres outage'. Requires raised_from.",
+          },
+          lowered_from: {
+            type: "string",
+            enum: ["critical", "warning"],
+            description: "The alert's label severity, when you escalate below it; must equal the label. Requires lower_reason. Refused for a prod critical.",
+          },
+          lower_reason: {
+            type: "string",
+            description: "Why the alert deserves less than its label, e.g. 'dev canary, no user impact'. Shown to the operators. Requires lowered_from.",
           },
           environment: {
             type: "string",
