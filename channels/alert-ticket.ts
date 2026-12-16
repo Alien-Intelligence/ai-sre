@@ -15,7 +15,9 @@
 // The exception, Leo's 12-16 rule "ticket critical non-sentinel alerts": a legacy alert whose label
 // severity is critical (a sentinel `page` counts as critical) that the session judged real gets one
 // issue too. The point where the session declares it real is the `escalate` tool, which calls
-// `ticketLegacy` (escalate-tool.ts); warnings and info stay in Slack. It runs in slack-sre.ts, with its
+// `ticketLegacy` (escalate-tool.ts), and so does the sweep of incidents.db verdicts (incident-tickets.ts);
+// warnings and info stay in Slack. A rule that later gains a sentinel_class is a new identity on the
+// sentinel path and gets a new issue; the legacy one stays as it was. Filing runs in slack-sre.ts, with its
 // own record file, through the same find-or-create below, keyed on the alert's fingerprint instead of
 // a group identity: the same dedup, comment-on-repeat and regression-on-closed rules. A resolve closes
 // nothing: the agent never transitions an issue, a person closes it, and a re-fire after that, escalated

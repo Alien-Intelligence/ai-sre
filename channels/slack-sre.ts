@@ -75,6 +75,7 @@ import { createKedbGit } from "./kedb-git.js";
 import { createKedbLoop, type KedbLoop, type ToolOutcome } from "./kedb-loop.js";
 import { createProposalStore } from "./proposal-store.js";
 import { createIncidentLookup } from "./incident-lookup.js";
+import { createIncidentTicketSweep } from "./incident-tickets.js";
 import { DEFAULT_SENTINEL_DIR } from "./alert-ticket.js";
 import { createOperatorWait } from "./operator-wait.js";
 import { startChannelLog } from "./channel-log.js";
@@ -364,6 +365,19 @@ const legacyTicketer = createAlertTicketer({
   persist: () => legacyTicketStore.save(legacyTicketRecords),
   callTimeoutMs: JIRA_TIMEOUT_MS,
   budgetMs: 3 * JIRA_TIMEOUT_MS,
+});
+
+// The same filing for a critical the session logs as real in incidents.db, whether or not it escalates
+// (incident-tickets.ts). Same ticketer and record file, so the two triggers never file twice.
+const INCIDENT_TICKET_INTERVAL_MS = 60 * 1000;
+const INCIDENT_TICKET_READ_TIMEOUT_MS = 10 * 1000;
+const incidentTicketSweep = createIncidentTicketSweep({
+  dbPath: join(DATA_DIR, "incidents.db"),
+  markPath: join(DATA_DIR, "incident-ticket-mark.json"),
+  timeoutMs: INCIDENT_TICKET_READ_TIMEOUT_MS,
+  alertOf: retainedAlertOf,
+  ticketer: legacyTicketer,
+  log: (line) => console.error(line),
 });
 
 // One top-level thread per waiting escalation, re-paged when it goes stale; see escalator.ts.
@@ -1402,6 +1416,13 @@ if (kedbLoop !== undefined) {
     (err) => console.error(`[slack-sre] KEDB review prompt failed: ${err instanceof Error ? err.message : String(err)}`)
   );
 }
+
+// Bounded: every sqlite3 call and Jira call in a sweep has its own timeout, and a sweep still going skips the next tick.
+startGuardedInterval(
+  () => incidentTicketSweep.run(),
+  INCIDENT_TICKET_INTERVAL_MS,
+  (err) => console.error(`[slack-sre] incident ticket sweep failed: ${err instanceof Error ? err.message : String(err)}`)
+);
 
 // The weekly KEDB digest runs on its own timer, never inside nagSweep: its stats run is bounded
 // at KEDB_STATS_TIMEOUT_MS, and a critical nag must not wait that long behind it.
