@@ -508,13 +508,22 @@ Since 0.12.0 the same channel also files an **SDS issue at alert creation** and 
   get an issue too, from slack-sre, the only writer of `data/legacy-alert-tickets.json`: from the
   `escalate` tool, and from a once-a-minute sweep of new `data/incidents.db` rows with verdict `real`
   (`data/incident-ticket-mark.json` is its high-water mark; the first run only marks the end of the
-  table, so history is never ticketed; a row whose Jira filing failed is retried). Both file through the
-  same ticketer, so whichever comes first files and the other finds the record and files nothing. A rule
+  table, so history is never ticketed). Both file through the same ticketer, so whichever comes first
+  files and the other finds the record and files nothing; an `escalate` for the firing already filed
+  (same `startsAt`) comments nothing, a new firing of it comments. A row that fails (Jira down, the
+  alert payload unreadable) is retried every minute, 30 attempts (about half an hour), then an
+  `[incident-tickets] ERROR: giving up on incident <id> ... fingerprint <fp>` line names it and it is
+  passed over; a sweep starts no new row after 4 minutes. Only the session's own verdict files:
+  `incidents.sh correct` is an UPDATE of an existing row, which the sweep does not see, so an operator
+  correction to `real` files no ticket (file one by hand). The mark file is never re-baselined by the
+  agent: if it is unreadable, or `incidents.db` has fewer rows than it records (the database was
+  recreated), the sweep errors every minute until the mark file is deleted, which re-baselines to the
+  end of the table. A rule
   that later gains a `sentinel_class` is a new identity and gets a new issue on the sentinel path; the
   legacy issue stays as it was.
 - The ticket kinds are read from the sentinel clone (`SRE_SENTINEL_DIR`, §4b) on every use, so
   that clone must be on the VM and kept current (`git pull`); legacy alerts (no `sentinel_class`)
-  are not ticketed.
+  are not ticketed on this path (legacy criticals: see above).
 - An alert with `sentinel_fix="alongside"` has its `sentinel_action` run on Rundeck with
   `target`, `fingerprint` and `incident=<the SDS key>`, once per (fingerprint, `startsAt`), only
   if the action is in `sentinel-remediation.json` (today also `restart_skupper_controller`) and the target
@@ -627,6 +636,13 @@ the VM, or the user's `~/.claude/settings.json`, can add rules but cannot lift a
 merge across files instead of overriding. Only managed settings could outrank it, and they are not
 used here. The release rsync ships `.claude/settings.json` (it is tracked), so a release also resets
 a hand edit of that file.
+
+**This deny list is defence in depth, not the boundary.** The session has Bash, and `.env` puts
+`SIGNOZ_TOKEN` in its environment, so `curl -X POST .../api/v1/rules` with that token writes an alert
+rule whatever the MCP deny says. The boundary is the key: **`SIGNOZ_TOKEN` must be a Viewer-role
+SigNoz API key** (it reads logs, traces, metrics, dashboards and alert rules, and SigNoz refuses it
+every write). An Admin or Editor key lets the bot change monitoring config; check the role of the key
+in SigNoz when you install or rotate it.
 
 Upgrading the package: read the new version's tool list and each handler's HTTP verbs (`npm pack
 signoz-mcp-server@<v>`), update `scripts/fixtures/signoz-mcp-server.tools.json` and the deny list;

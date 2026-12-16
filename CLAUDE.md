@@ -410,6 +410,9 @@ alerts never called `escalate` at all. These rules exist so that cannot happen a
    severity itself, and files through the same path, so escalating as well never files twice. A row
    logged with no `--fingerprint`, or whose alert payload is gone, cannot be verified and gets no
    ticket (it is logged): always pass `--fingerprint`. Noise, flap and warnings get no ticket.
+   Only the verdict you log yourself counts: `incidents.sh correct` (an operator turning a verdict to
+   `real` later) is an UPDATE the sweep never sees, so it files no ticket; say so to the operator if
+   a corrected incident needs one.
 3. **Then record it:** `./scripts/incidents.sh mark-escalated --id <incident id>`. The CLI refuses
    `escalated` unless the tool's records show the page: a live escalation of that fingerprint
    that you called `escalate` for in the last 120 min. `--escalation-of <fingerprint>` instead
