@@ -52,10 +52,10 @@ function stringFields(value: unknown): Record<string, string> {
  * kept (never pushed, or past the 7 days). Rejects when the directory or the file cannot be read or
  * is not an alert: that is not the same as none being kept.
  */
-export function createRetainedAlertLookup(options: AlertLabelLookupOptions): (fingerprint: string) => Promise<AlertmanagerAlert | undefined> {
+function createNewestFiringReader(options: AlertLabelLookupOptions): (fingerprint: string) => Promise<Record<string, unknown> | undefined> {
   const { payloadDir, timeoutMs } = options;
 
-  async function read(fingerprint: string): Promise<AlertmanagerAlert | undefined> {
+  async function read(fingerprint: string): Promise<Record<string, unknown> | undefined> {
     const dir = join(payloadDir, fingerprintDir(fingerprint));
     let names: string[];
     try {
@@ -73,27 +73,41 @@ export function createRetainedAlertLookup(options: AlertLabelLookupOptions): (fi
     if (typeof alert !== "object" || alert === null || !("labels" in alert) || typeof alert.labels !== "object" || alert.labels === null) {
       throw new Error(`${newest} holds no alert labels`);
     }
-    const raw = alert as Record<string, unknown>;
-    return {
-      status: "firing",
-      labels: stringFields(raw.labels),
-      annotations: stringFields(raw.annotations),
-      startsAt: typeof raw.startsAt === "string" ? raw.startsAt : "",
-      endsAt: typeof raw.endsAt === "string" ? raw.endsAt : "",
-      ...(typeof raw.generatorURL === "string" ? { generatorURL: raw.generatorURL } : {}),
-      fingerprint: typeof raw.fingerprint === "string" ? raw.fingerprint : fingerprint,
-    };
+    return alert as Record<string, unknown>;
   }
 
   return (fingerprint) => withTimeout(read(fingerprint), timeoutMs, "reading the retained alert");
 }
 
+/**
+ * The newest retained firing of `fingerprint` as Alertmanager sent it, or undefined when none is
+ * kept. Rejects when it cannot be read or lacks what an issue needs (a startsAt).
+ */
+export function createRetainedAlertLookup(options: AlertLabelLookupOptions): (fingerprint: string) => Promise<AlertmanagerAlert | undefined> {
+  const newest = createNewestFiringReader(options);
+  return async (fingerprint) => {
+    const raw = await newest(fingerprint);
+    if (raw === undefined) return undefined;
+    if (typeof raw.startsAt !== "string" || raw.startsAt === "") throw new Error(`the retained alert of ${fingerprint} has no startsAt`);
+    return {
+      status: "firing",
+      labels: stringFields(raw.labels),
+      annotations: stringFields(raw.annotations),
+      startsAt: raw.startsAt,
+      endsAt: typeof raw.endsAt === "string" ? raw.endsAt : "",
+      ...(typeof raw.generatorURL === "string" ? { generatorURL: raw.generatorURL } : {}),
+      fingerprint: typeof raw.fingerprint === "string" ? raw.fingerprint : fingerprint,
+    };
+  };
+}
+
 /** The labels of the newest retained firing of a fingerprint, or undefined when none is kept. Rejects on a read failure. */
 export function createAlertLabelLookup(options: AlertLabelLookupOptions): LabelsOf {
-  const alertOf = createRetainedAlertLookup(options);
+  const newest = createNewestFiringReader(options);
   return async (fingerprint) => {
-    const alert = await alertOf(fingerprint);
-    if (alert === undefined) return undefined;
-    return { severity: alert.labels.severity, environment: alert.labels.environment, cluster: alert.labels.k8s_cluster_name };
+    const raw = await newest(fingerprint);
+    if (raw === undefined) return undefined;
+    const labels = stringFields(raw.labels);
+    return { severity: labels.severity, environment: labels.environment, cluster: labels.k8s_cluster_name };
   };
 }
