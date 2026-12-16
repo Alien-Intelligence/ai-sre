@@ -84,7 +84,7 @@ export interface AlertDeliveryDeps {
   /** Hands one remediable alert to the remediator. Must not throw; the work is not awaited. */
   remediate: (alert: AlertmanagerAlert) => void;
   /** Files the SDS issue of the group a ticket-kind alert belongs to. Never rejects. */
-  ticketer: AlertTicketer;
+  ticketer: Pick<AlertTicketer, "ticketFor">;
   /** Hands one fix-alongside alert, with what the ticketer returned, to the remediator. Must not throw; not awaited. */
   fixAlongside: (alert: AlertmanagerAlert, ticket: TicketOutcome | undefined) => void;
   log?: (line: string) => void;

@@ -397,6 +397,22 @@ alerts never called `escalate` at all. These rules exist so that cannot happen a
    label read. If the label cannot be read the call is refused (retry); an alert with no retained
    payload (an escalation with no firing alert behind it) stands at your severity and the post
    says the label is "not verified" (and why).
+   **A legacy critical you escalate gets an SDS ticket.** A critical alert with no `sentinel_class`
+   label (sentinel `page` counts as critical) that you escalate is one you judged real: `escalate` files
+   one SDS issue for it itself (never by hand), keyed on the fingerprint and carrying alertname,
+   cluster, environment and your message as the assessment, and names it in its answer. A repeat
+   while the issue is open is commented on it, one after it was closed is a regression issue; a
+   joined thread files nothing new. Warnings and info stay in Slack, and sentinel-class alerts keep
+   their own ticket path. If the answer says the ticket was NOT filed, the escalation stands: call
+   `escalate` again to retry it. Lowering a critical (`lowered_from`) never cancels the ticket. A
+   critical you log as `real` without escalating gets the same ticket within a minute of
+   `incidents.sh log`: slack-sre reads new incidents.db rows, checks the alert's retained label
+   severity itself, and files through the same path, so escalating as well never files twice. A row
+   logged with no `--fingerprint`, or whose alert payload is gone, cannot be verified and gets no
+   ticket (it is logged): always pass `--fingerprint`. Noise, flap and warnings get no ticket.
+   Only the verdict you log yourself counts: `incidents.sh correct` (an operator turning a verdict to
+   `real` later) is an UPDATE the sweep never sees, so it files no ticket; say so to the operator if
+   a corrected incident needs one.
 3. **Then record it:** `./scripts/incidents.sh mark-escalated --id <incident id>`. The CLI refuses
    `escalated` unless the tool's records show the page: a live escalation of that fingerprint
    that you called `escalate` for in the last 120 min. `--escalation-of <fingerprint>` instead

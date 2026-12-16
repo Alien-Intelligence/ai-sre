@@ -1,0 +1,21 @@
+{
+  "package": "signoz-mcp-server",
+  "version": "1.2.2",
+  "source": "tool names from the ListTools handler of the published tarball (npm pack signoz-mcp-server@1.2.2: dist/index.js, the `name:` of each tool); verdicts from each tool's handler and the HTTP verbs of the client calls it makes (dist/client.js). Re-read both on every version bump.",
+  "tools": {
+    "get_system_health": "read",
+    "get_services": "read",
+    "get_service_details": "read",
+    "get_trace": "read",
+    "get_dependency_graph": "read",
+    "query_metrics": "read",
+    "search_logs": "read",
+    "get_dashboards": "read",
+    "get_dashboard": "read",
+    "get_alerts": "read",
+    "get_infrastructure": "read",
+    "get_license_info": "read",
+    "create_alert_rule": "write",
+    "start_live_tail": "unsafe"
+  }
+}

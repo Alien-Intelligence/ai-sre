@@ -45,7 +45,10 @@ import {
   SUPERSEDE_AFTER_MS,
   supersedeOlderThan,
 } from "./escalation-store.js";
-import { createAlertLabelLookup } from "./alert-labels.js";
+import { createAlertLabelLookup, createRetainedAlertLookup } from "./alert-labels.js";
+import { createAlertTicketStore } from "./alert-ticket-store.js";
+import { createAlertTicketer } from "./alert-ticket.js";
+import { createJiraClient, readJiraConfig } from "./jira-client.js";
 import { runEscalateTool } from "./escalate-tool.js";
 import { createEscalator } from "./escalator.js";
 import { dueNag, type NagSettings } from "./escalation-nag.js";
@@ -72,6 +75,7 @@ import { createKedbGit } from "./kedb-git.js";
 import { createKedbLoop, type KedbLoop, type ToolOutcome } from "./kedb-loop.js";
 import { createProposalStore } from "./proposal-store.js";
 import { createIncidentLookup } from "./incident-lookup.js";
+import { createIncidentTicketSweep } from "./incident-tickets.js";
 import { DEFAULT_SENTINEL_DIR } from "./alert-ticket.js";
 import { createOperatorWait } from "./operator-wait.js";
 import { startChannelLog } from "./channel-log.js";
@@ -347,6 +351,35 @@ function threadLink(channel: string, ts: string): string {
 // Bound on reading an alert's retained labels for the escalate tool (escalator.ts).
 const ESCALATION_LABEL_READ_TIMEOUT_MS = 5 * 1000;
 
+// The SDS issue of a legacy critical the session escalates (alert-ticket.ts `ticketLegacy`). Its own
+// record file: signoz-webhook.ts is the only writer of alert-tickets.json. Jira's label, the same
+// ALERT{hash} scheme, is what finds an issue whichever process filed it.
+const JIRA_TIMEOUT_MS = 5 * 1000;
+const alertPayloadsDir = join(DATA_DIR, "alert-payloads");
+const retainedAlertOf = createRetainedAlertLookup({ payloadDir: alertPayloadsDir, timeoutMs: ESCALATION_LABEL_READ_TIMEOUT_MS });
+const legacyTicketStore = createAlertTicketStore({ path: join(DATA_DIR, "legacy-alert-tickets.json") });
+const legacyTicketRecords = legacyTicketStore.load();
+const legacyTicketer = createAlertTicketer({
+  jira: createJiraClient(readJiraConfig(process.env), { timeoutMs: JIRA_TIMEOUT_MS }),
+  records: legacyTicketRecords,
+  persist: () => legacyTicketStore.save(legacyTicketRecords),
+  callTimeoutMs: JIRA_TIMEOUT_MS,
+  budgetMs: 3 * JIRA_TIMEOUT_MS,
+});
+
+// The same filing for a critical the session logs as real in incidents.db, whether or not it escalates
+// (incident-tickets.ts). Same ticketer and record file, so the two triggers never file twice.
+const INCIDENT_TICKET_INTERVAL_MS = 60 * 1000;
+const INCIDENT_TICKET_READ_TIMEOUT_MS = 10 * 1000;
+const incidentTicketSweep = createIncidentTicketSweep({
+  dbPath: join(DATA_DIR, "incidents.db"),
+  markPath: join(DATA_DIR, "incident-ticket-mark.json"),
+  timeoutMs: INCIDENT_TICKET_READ_TIMEOUT_MS,
+  alertOf: retainedAlertOf,
+  ticketer: legacyTicketer,
+  log: (line) => console.error(line),
+});
+
 // One top-level thread per waiting escalation, re-paged when it goes stale; see escalator.ts.
 const escalator = createEscalator({
   channel: SRE_SLACK_CHANNEL,
@@ -355,7 +388,8 @@ const escalator = createEscalator({
   persist: persistEscalations,
   poster: slackPoster,
   // The label an escalation below critical is held to; signoz-webhook retains it (alert-payload-store.ts)
-  labelsOf: createAlertLabelLookup({ payloadDir: join(DATA_DIR, "alert-payloads"), timeoutMs: ESCALATION_LABEL_READ_TIMEOUT_MS }),
+  log: (line) => console.error(line),
+  labelsOf: createAlertLabelLookup({ payloadDir: alertPayloadsDir, timeoutMs: ESCALATION_LABEL_READ_TIMEOUT_MS }),
   botUserId: () => BOT_USER_ID,
   rememberThread: (ts) => threadOwnership.remember(ts),
   threadLink,
@@ -797,7 +831,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
   }
 
-  if (name === "escalate") return runEscalateTool(args, { escalator, log: (line) => console.error(line) });
+  if (name === "escalate") {
+    return runEscalateTool(args, { escalator, tickets: { alertOf: retainedAlertOf, ticketer: legacyTicketer }, log: (line) => console.error(line) });
+  }
 
   if (name === "resolve_escalation") {
     const { alert_fingerprint, resolution_message } = args as {
@@ -1380,6 +1416,13 @@ if (kedbLoop !== undefined) {
     (err) => console.error(`[slack-sre] KEDB review prompt failed: ${err instanceof Error ? err.message : String(err)}`)
   );
 }
+
+// Bounded: every sqlite3 call and Jira call in a sweep has its own timeout, and a sweep still going skips the next tick.
+startGuardedInterval(
+  () => incidentTicketSweep.run(),
+  INCIDENT_TICKET_INTERVAL_MS,
+  (err) => console.error(`[slack-sre] incident ticket sweep failed: ${err instanceof Error ? err.message : String(err)}`)
+);
 
 // The weekly KEDB digest runs on its own timer, never inside nagSweep: its stats run is bounded
 // at KEDB_STATS_TIMEOUT_MS, and a critical nag must not wait that long behind it.

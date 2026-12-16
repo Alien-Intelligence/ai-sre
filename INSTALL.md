@@ -398,7 +398,7 @@ cp .env.example .env
 # The operators are NOT in .env: they are channels/operators.json (see "Operator roster" below)
 # GITLAB_TOKEN: group access token with read_api scope (Reporter level)
 # JIRA_BASE_URL / JIRA_USER_EMAIL / JIRA_API_TOKEN: an Atlassian API token for an account
-#   that can create and comment on SDS issues (the Trivy channel files one ticket per image)
+#   that can create and comment on SDS issues (the Trivy channel files one ticket per image, slack-sre one per legacy critical)
 # TRIVY_DIGEST_HOUR_UTC: hour of the daily Trivy digest, 0-23 (default 7)
 # KEDB_DIGEST_HOUR_UTC: hour (UTC, Mondays) of the weekly KEDB digest, 0-23 (default 8)
 # ACK_DELAY_MS / OPERATOR_FOLLOWUP_MS: when the channel posts "On it" for a quiet agent (default
@@ -455,7 +455,7 @@ from `channels/operators.json` of 0.17.0), then reset pm2 so its saved environme
    shows `operators: ...; KEDB approvers: ...`, and the person is not in it.
 4. Remove them from the Slack channel and revoke any other access they had (the roster does not do that).
 
-The Trivy channel posts to Slack and Jira itself, so it also requires `SLACK_BOT_TOKEN`,
+Jira is used by the Trivy channel, by signoz-webhook (sentinel tickets) and by slack-sre (a legacy critical the session judges real, from `escalate` or from incidents.db). The Trivy channel posts to Slack and Jira itself, so it also requires `SLACK_BOT_TOKEN`,
 `SRE_SLACK_CHANNEL` and the three `JIRA_*` variables; it pages the same roster. Without any of them it
 refuses to start. `start-agent.sh` checks every setting the channels require before it stops
 the running session: if one is missing it names it in pm2's error log and the team channel,
@@ -504,9 +504,26 @@ Since 0.12.0 the same channel also files an **SDS issue at alert creation** and 
   alert text says so (meta `sds_issue_error`). Same account as the Trivy channel (`JIRA_*`); each
   Jira call times out after 5 s, the whole filing after 15 s. A repeat of the group while its issue is open comments the new episode on it. If its latest issue is closed it is a regression: a NEW issue labelled `regression`, linked (`Relates`) to the closed one and naming it; the closed issue is never reopened or transitioned. A re-sent alert whose group still has no issue (Jira was down) is filed then, and its fix starts. The group → issue record is
   `data/alert-tickets.json` (safe to delete: the label finds the issue again).
+- **Legacy criticals** (no `sentinel_class`, label severity `critical` or `page`) the session judges real
+  get an issue too, from slack-sre, the only writer of `data/legacy-alert-tickets.json`: from the
+  `escalate` tool, and from a once-a-minute sweep of new `data/incidents.db` rows with verdict `real`
+  (`data/incident-ticket-mark.json` is its high-water mark; the first run only marks the end of the
+  table, so history is never ticketed). Both file through the same ticketer, so whichever comes first
+  files and the other finds the record and files nothing; an `escalate` for the firing already filed
+  (same `startsAt`) comments nothing, a new firing of it comments. A row that fails (Jira down, the
+  alert payload unreadable) is retried every minute, 30 attempts (about half an hour), then an
+  `[incident-tickets] ERROR: giving up on incident <id> ... fingerprint <fp>` line names it and it is
+  passed over; a sweep starts no new row after 4 minutes. Only the session's own verdict files:
+  `incidents.sh correct` is an UPDATE of an existing row, which the sweep does not see, so an operator
+  correction to `real` files no ticket (file one by hand). The mark file is never re-baselined by the
+  agent: if it is unreadable, or `incidents.db` has fewer rows than it records (the database was
+  recreated), the sweep errors every minute until the mark file is deleted, which re-baselines to the
+  end of the table. A rule
+  that later gains a `sentinel_class` is a new identity and gets a new issue on the sentinel path; the
+  legacy issue stays as it was.
 - The ticket kinds are read from the sentinel clone (`SRE_SENTINEL_DIR`, §4b) on every use, so
   that clone must be on the VM and kept current (`git pull`); legacy alerts (no `sentinel_class`)
-  are not ticketed.
+  are not ticketed on this path (legacy criticals: see above).
 - An alert with `sentinel_fix="alongside"` has its `sentinel_action` run on Rundeck with
   `target`, `fingerprint` and `incident=<the SDS key>`, once per (fingerprint, `startsAt`), only
   if the action is in `sentinel-remediation.json` (today also `restart_skupper_controller`) and the target
@@ -592,17 +609,8 @@ cat > ~/.claude/settings.json <<'EOF'
 }
 EOF
 
-# Project-level settings
-mkdir -p ~/sre-agent/.claude
-cat > ~/sre-agent/.claude/settings.json <<'EOF'
-{
-  "skipDangerousModePermissionPrompt": true,
-  "enableAllProjectMcpServers": true,
-  "permissions": {
-    "defaultMode": "bypassPermissions"
-  }
-}
-EOF
+# Project-level settings: ~/sre-agent/.claude/settings.json is tracked in the repo and ships with
+# every release (unattended startup, and the deny list below); nothing to write here.
 
 # Project local settings (not committed to git)
 mkdir -p ~/.claude/projects/-home-sre-agent-sre-agent
@@ -615,6 +623,30 @@ cat > ~/.claude/projects/-home-sre-agent-sre-agent/settings.local.json <<'EOF'
 }
 EOF
 ```
+
+### The bot may read SigNoz, never write to it
+
+`.mcp.json` runs `signoz-mcp-server` at one exact version, and the tracked `.claude/settings.json`
+denies every tool of that version that is not read-only (`create_alert_rule`, which writes an alert
+rule, and `start_live_tail`, which prints the API token in a curl line). Deny rules apply in every
+permission mode including `bypassPermissions` (Claude Code docs, "Permission modes": "Deny rules
+block in every mode, including `bypassPermissions`"), and deny is checked before allow ("Rules are
+evaluated in order: deny, then ask, then allow", "Configure permissions"). A `settings.local.json` on
+the VM, or the user's `~/.claude/settings.json`, can add rules but cannot lift a deny: permission lists
+merge across files instead of overriding. Only managed settings could outrank it, and they are not
+used here. The release rsync ships `.claude/settings.json` (it is tracked), so a release also resets
+a hand edit of that file.
+
+**This deny list is defence in depth, not the boundary.** The session has Bash, and `.env` puts
+`SIGNOZ_TOKEN` in its environment, so `curl -X POST .../api/v1/rules` with that token writes an alert
+rule whatever the MCP deny says. The boundary is the key: **`SIGNOZ_TOKEN` must be a Viewer-role
+SigNoz API key** (it reads logs, traces, metrics, dashboards and alert rules, and SigNoz refuses it
+every write). An Admin or Editor key lets the bot change monitoring config; check the role of the key
+in SigNoz when you install or rotate it.
+
+Upgrading the package: read the new version's tool list and each handler's HTTP verbs (`npm pack
+signoz-mcp-server@<v>`), update `scripts/fixtures/signoz-mcp-server.tools.json` and the deny list;
+`scripts/signoz-mcp-guard.test.ts` fails until both agree.
 
 ## 9. Authenticate Claude Code
 

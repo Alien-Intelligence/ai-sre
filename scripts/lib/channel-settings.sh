@@ -22,7 +22,7 @@ REQUIRED_CHANNEL_SETTINGS=(
   SIGNOZ_WEBHOOK_TOKEN
   RUNDECK_URL
   RUNDECK_API_TOKEN
-  # slack-sre; trivy-webhook posts with the same bot and channel
+  # slack-sre (it also files the SDS issue of an escalated legacy critical, JIRA_* below); trivy-webhook posts with the same bot and channel
   SLACK_BOT_TOKEN
   SLACK_APP_TOKEN
   SRE_SLACK_CHANNEL

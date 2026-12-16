@@ -58,3 +58,14 @@ test("a save leaves no temp file, creates the directory, and reports an unwritab
   const blocked = createAlertTicketStore({ path: join(path, "inside-a-file", "x.json") });
   assert.throws(() => blocked.save(new Map()), /failed to persist/);
 });
+
+test("the startsAt of the firing an issue was filed for survives a save and a load", () => {
+  const path = scratchPath();
+  const store = createAlertTicketStore({ path, now: () => NOW });
+
+  store.save(new Map([[RECORD.identity, { ...RECORD, startsAt: "2026-12-15T02:10:00Z" }]]));
+
+  assert.equal(store.load().get(RECORD.identity)?.startsAt, "2026-12-15T02:10:00Z");
+  writeFileSync(path, JSON.stringify([{ ...RECORD, startsAt: 5 }]));
+  assert.equal(store.load().size, 0, "a startsAt that is not a string is a malformed record");
+});

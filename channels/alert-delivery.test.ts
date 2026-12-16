@@ -19,7 +19,7 @@ import { createAlertTicketer, type AlertTicketer, type TicketKinds, type TicketO
 import type { AlertTicketRecord } from "./alert-ticket-store.js";
 import type { JiraClient } from "./jira-client.js";
 
-const NO_TICKETS: AlertTicketer = { ticketFor: async () => undefined };
+const NO_TICKETS: Pick<AlertTicketer, "ticketFor"> = { ticketFor: async () => undefined };
 
 const STARTS_AT = "2026-10-28T08:40:00.123456789Z";
 
@@ -67,7 +67,7 @@ function harness(
     /** What the ticketer answers; none by default. */
     ticket?: TicketOutcome;
     /** A real ticketer instead of a canned answer. */
-    ticketer?: AlertTicketer;
+    ticketer?: Pick<AlertTicketer, "ticketFor">;
   } = {}
 ) {
   let clock = Date.parse("2026-10-28T09:00:00Z");
@@ -908,7 +908,7 @@ test("a restart while the issue is being filed does not turn the alert's retry i
   const path = join(mkdtempSync(join(tmpdir(), "alert-delivery-")), "alert-dedupe.json");
   const clock = Date.parse("2026-10-28T09:00:00Z");
   let release: () => void = () => {};
-  const slow: AlertTicketer = { ticketFor: () => new Promise((resolve) => (release = () => resolve(undefined))) };
+  const slow: Pick<AlertTicketer, "ticketFor"> = { ticketFor: () => new Promise((resolve) => (release = () => resolve(undefined))) };
   const common = { firingState: { continues: () => undefined, accept: () => {}, release: () => {}, observe: () => {}, flush: () => {} }, remediate: () => {}, fixAlongside: () => {}, log: () => {}, resolvedReplier: { find: () => undefined, reply: async () => {} }, flapHold: createFlapHold({ now: () => clock }) };
   const pushedAfter: AlertmanagerAlert[] = [];
 

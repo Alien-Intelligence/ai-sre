@@ -15,6 +15,10 @@ const SLACK_ENV = {
   SLACK_BOT_TOKEN: "xoxb-test",
   SLACK_APP_TOKEN: "xapp-test",
   SRE_SLACK_CHANNEL: "C0TEST",
+  // The escalate tool files SDS issues for legacy criticals, so the channel needs Jira too
+  JIRA_BASE_URL: "https://example.atlassian.net",
+  JIRA_USER_EMAIL: "sre@example.com",
+  JIRA_API_TOKEN: "jira-secret",
 };
 
 function startSlack(env: Record<string, string | undefined>) {
