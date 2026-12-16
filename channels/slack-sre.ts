@@ -51,8 +51,8 @@ import { createAlertTicketer } from "./alert-ticket.js";
 import { createJiraClient, readJiraConfig } from "./jira-client.js";
 import { runEscalateTool } from "./escalate-tool.js";
 import { createEscalator } from "./escalator.js";
-import { dueNag, type NagSettings } from "./escalation-nag.js";
-import { loadFiringSnapshot } from "./alert-firing-state.js";
+import { dueNag, isNagged, resolvedAlertState, type NagSettings } from "./escalation-nag.js";
+import { createFiringReader, loadFiringSnapshot } from "./alert-firing-state.js";
 import { buildEscalationDigest, createDigestClock, type UnrecordedReport } from "./escalation-digest.js";
 import { sweepUnrecorded } from "./unrecorded-alerts.js";
 import { isDailySlotDue, parseHourUtc } from "./daily-slot.js";
@@ -236,6 +236,8 @@ const NAG_SETTINGS: NagSettings = {
 // the digest, never dropped.
 const FIRING_STATE_PATH = join(DATA_DIR, "alert-firing.json");
 const startupFiring = loadFiringSnapshot({ path: FIRING_STATE_PATH });
+// The nag sweep reads it every minute: a broken file is reported once, not every sweep
+const readFiring = createFiringReader({ path: FIRING_STATE_PATH });
 
 const escalationStore = createEscalationStore({
   path: join(DATA_DIR, "slack-escalations.json"),
@@ -259,6 +261,17 @@ const retiredEscalations = supersedeOlderThan(activeEscalations, Date.now(), SUP
 if (retiredEscalations > 0) {
   persistEscalations();
   console.error(`[slack-sre] superseded ${retiredEscalations} escalation(s) older than ${SUPERSEDE_AFTER_MS / HOUR_MS} h`);
+}
+
+// Escalations whose alert already resolved before this start: they stop nagging now (escalation-nag.ts).
+// Counted here so the operator can see why a thread went quiet after a deploy; the sweep logs the ones
+// that resolve while running.
+const resolvedNagLogged = new Set<string>();
+for (const esc of activeEscalations.values()) {
+  const resolved = isNagged(esc) ? resolvedAlertState(esc, startupFiring) : undefined;
+  if (resolved === undefined) continue;
+  resolvedNagLogged.add(esc.alertFingerprint);
+  console.error(`[slack-sre] not nagging ${esc.alertFingerprint} (${esc.alertName}): its alert resolved at ${new Date(resolved.resolvedAt).toISOString()}`);
 }
 
 const digestClock = createDigestClock(join(DATA_DIR, "slack-escalation-digest.json"));
@@ -1239,9 +1252,19 @@ async function nagSweep(): Promise<void> {
   const now = Date.now();
   let escalationsChanged = false;
 
+  // Read afresh each sweep: signoz-webhook.ts writes it when an alert resolves or fires again
+  const firing = readFiring();
+
   // Critical only; warnings and info wait for the daily digest (escalation-nag.ts)
   for (const [fingerprint, esc] of activeEscalations) {
-    const nag = dueNag(esc, now, NAG_SETTINGS);
+    const resolved = isNagged(esc) ? resolvedAlertState(esc, firing) : undefined;
+    if (resolved === undefined) {
+      resolvedNagLogged.delete(fingerprint);
+    } else if (!resolvedNagLogged.has(fingerprint)) {
+      resolvedNagLogged.add(fingerprint);
+      console.error(`[slack-sre] not nagging ${fingerprint} (${esc.alertName}): its alert resolved at ${new Date(resolved.resolvedAt).toISOString()}`);
+    }
+    const nag = dueNag(esc, now, NAG_SETTINGS, firing);
     if (nag === undefined) continue;
 
     esc.lastNagAt = now;
