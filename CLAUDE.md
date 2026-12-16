@@ -404,7 +404,12 @@ alerts never called `escalate` at all. These rules exist so that cannot happen a
    while the issue is open is commented on it, one after it was closed is a regression issue; a
    joined thread files nothing new. Warnings and info stay in Slack, and sentinel-class alerts keep
    their own ticket path. If the answer says the ticket was NOT filed, the escalation stands: call
-   `escalate` again to retry it. A real critical you do not escalate (noise, flap) gets no ticket.
+   `escalate` again to retry it. Lowering a critical (`lowered_from`) never cancels the ticket. A
+   critical you log as `real` without escalating gets the same ticket within a minute of
+   `incidents.sh log`: slack-sre reads new incidents.db rows, checks the alert's retained label
+   severity itself, and files through the same path, so escalating as well never files twice. A row
+   logged with no `--fingerprint`, or whose alert payload is gone, cannot be verified and gets no
+   ticket (it is logged): always pass `--fingerprint`. Noise, flap and warnings get no ticket.
 3. **Then record it:** `./scripts/incidents.sh mark-escalated --id <incident id>`. The CLI refuses
    `escalated` unless the tool's records show the page: a live escalation of that fingerprint
    that you called `escalate` for in the last 120 min. `--escalation-of <fingerprint>` instead
