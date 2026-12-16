@@ -62,7 +62,7 @@ export function slackPermalink(teamUrl: string, channel: string, ts: string, thr
 }
 
 export interface ClassifyOptions {
-  /** Slack user id → display name of the people who may approve (SRE_KEDB_APPROVERS). */
+  /** Slack user id → display name of the people who may approve (kedb_approvers in channels/operators.json). */
   approvers: ReadonlyMap<string, string>;
   /** The newest revision of every proposal. */
   proposals: Proposal[];

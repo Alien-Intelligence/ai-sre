@@ -11,7 +11,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { JIRA_SETTINGS } from "../channels/jira-client.js";
@@ -24,8 +24,6 @@ const COMPLETE_SETTINGS: Record<string, string> = {
   SLACK_BOT_TOKEN: "xoxb-test-token",
   SLACK_APP_TOKEN: "xapp-test-token",
   SRE_SLACK_CHANNEL: "C0TESTCHAN",
-  SRE_OPERATORS: "U0TEST:Leo",
-  SRE_KEDB_APPROVERS: "U0TEST",
   TRIVY_WEBHOOK_TOKEN: "trivy-secret",
   JIRA_BASE_URL: "https://example.atlassian.net",
   JIRA_USER_EMAIL: "sre-agent@example.com",
@@ -92,11 +90,17 @@ test("missing_channel_settings names every unset or blank setting", () => {
 // Runs the real start-agent.sh from a sandbox copy, with its .env, a tmux that only logs
 // (has-session succeeds when a session is said to be running, anything else fails) and the
 // Slack stub curl. The environment is built from scratch so no real setting leaks in.
-function startAgent(env: Record<string, string>, sessionRunning: boolean) {
+function startAgent(env: Record<string, string>, sessionRunning: boolean, options: { withRoster?: boolean; roster?: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "sre-start-"));
   const bin = join(dir, "bin");
   mkdirSync(join(dir, "scripts/lib"), { recursive: true });
   mkdirSync(bin);
+  // The roster check runs the channels' own loader (bun in production; node here, same code)
+  cpSync("channels", join(dir, "channels"), { recursive: true });
+  copyFileSync("package.json", join(dir, "package.json"));
+  symlinkSync(join(process.cwd(), "node_modules"), join(dir, "node_modules"));
+  if (options.roster !== undefined) writeFileSync(join(dir, "channels/operators.json"), options.roster);
+  if (options.withRoster === false) rmSync(join(dir, "channels/operators.json"));
   copyFileSync("scripts/start-agent.sh", join(dir, "scripts/start-agent.sh"));
   for (const lib of readdirSync("scripts/lib")) copyFileSync(join("scripts/lib", lib), join(dir, "scripts/lib", lib));
   writeFileSync(join(dir, ".env"), Object.entries(env).map(([name, value]) => `${name}=${value}\n`).join(""));
@@ -104,6 +108,8 @@ function startAgent(env: Record<string, string>, sessionRunning: boolean) {
     join(bin, "tmux"),
     `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${dir}/tmux.log"\n[ "$1" = has-session ] && [ -n "$STUB_SESSION_RUNNING" ]\n`
   );
+  writeFileSync(join(bin, "bun"), '#!/usr/bin/env bash\nexec node --import tsx "$@"\n');
+  chmodSync(join(bin, "bun"), 0o755);
   copyFileSync("scripts/fixtures/curl-stub.sh", join(bin, "curl"));
   chmodSync(join(bin, "tmux"), 0o755);
   chmodSync(join(bin, "curl"), 0o755);
@@ -214,5 +220,50 @@ test("a log file the agent cannot append to is refused too", { skip: process.get
 
   assert.equal(result.status, 1, result.stderr);
   assert.match(result.stderr, /channels\.log is not writable/);
+  assert.deepEqual(result.tmuxCalls, ["has-session -t sre-agent"]);
+});
+
+// The roster is channels/operators.json since 0.17.0. A leftover SRE_OPERATORS or
+// SRE_KEDB_APPROVERS in .env would be refused by the channels after the running session was
+// killed, and a deploy that lost the file would fail the same way: both are caught first.
+for (const stale of ["SRE_OPERATORS", "SRE_KEDB_APPROVERS", "SRE_OPERATORS_FILE"]) {
+  test(`a start with ${stale} still in .env is refused before the running session is touched`, () => {
+    const result = startAgent({ ...COMPLETE_SETTINGS, [stale]: "U0TEST" }, true);
+
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, new RegExp(`not restarting: .*${stale} is set`));
+    assert.match(result.stderr, /channels\/operators\.json/);
+    assert.match(result.stderr, /pm2 delete sre-agent && pm2 start ecosystem\.config\.cjs && pm2 save/);
+    assert.match(result.stderr, /session already running was left as it is/);
+    assert.deepEqual(result.tmuxCalls, ["has-session -t sre-agent"]);
+    assert.match(JSON.parse(result.slackBody ?? "{}").text, new RegExp(`${stale} is set`));
+  });
+}
+
+test("a start whose release lacks channels/operators.json is refused before the running session is touched", () => {
+  const result = startAgent(COMPLETE_SETTINGS, true, { withRoster: false });
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /not restarting: cannot read the operator roster .*channels\/operators\.json/);
+  assert.deepEqual(result.tmuxCalls, ["has-session -t sre-agent"]);
+});
+
+// Presence is not enough: the channels validate the roster and exit 1, which start-agent.sh
+// would see only after it had killed the working session
+test("a start with a malformed roster is refused before the running session is touched", () => {
+  const result = startAgent(COMPLETE_SETTINGS, true, { roster: "{not json" });
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /not restarting: operator roster .*operators\.json: is not valid JSON/);
+  assert.match(result.stderr, /session already running was left as it is/);
+  assert.deepEqual(result.tmuxCalls, ["has-session -t sre-agent"]);
+});
+
+test("a start with an approver who is not an operator is refused before the running session is touched", () => {
+  const roster = JSON.stringify({ operators: [{ slack_user_id: "U054PDMV69X", name: "Leo" }], kedb_approvers: ["U0NOTANOP"] });
+  const result = startAgent(COMPLETE_SETTINGS, true, { roster });
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /U0NOTANOP is not an operator/);
   assert.deepEqual(result.tmuxCalls, ["has-session -t sre-agent"]);
 });

@@ -45,7 +45,9 @@ import {
   SUPERSEDE_AFTER_MS,
   supersedeOlderThan,
 } from "./escalation-store.js";
-import { createEscalator, parseEscalateArgs, type EscalateOutcome } from "./escalator.js";
+import { createAlertLabelLookup } from "./alert-labels.js";
+import { runEscalateTool } from "./escalate-tool.js";
+import { createEscalator } from "./escalator.js";
 import { dueNag, type NagSettings } from "./escalation-nag.js";
 import { loadFiringSnapshot } from "./alert-firing-state.js";
 import { buildEscalationDigest, createDigestClock, type UnrecordedReport } from "./escalation-digest.js";
@@ -58,18 +60,17 @@ import { slackPermalink } from "./kedb-approval.js";
 import { createSlackPostClient, createSlackPoster, describePostFailure, SlackPostRejected } from "./slack-poster.js";
 import { withTimeout } from "./with-timeout.js";
 import { normalizeReplyText } from "./slack-text.js";
-import { isTrivyEscalation, TRIVY_ESCALATION_REFUSED } from "./escalation-policy.js";
 import {
+  loadOperatorConfig,
   operatorMentions,
   operatorRoster,
-  parseOperators,
+  staleRosterMessage,
   type OperatorRoster,
 } from "./operators.js";
 import { DEFAULT_KEDB_DIR } from "./kedb-index.js";
 import { createKedbGit } from "./kedb-git.js";
 import { createKedbLoop, type KedbLoop, type ToolOutcome } from "./kedb-loop.js";
 import { createProposalStore } from "./proposal-store.js";
-import { parseApprovers } from "./kedb-approvers.js";
 import { createIncidentLookup } from "./incident-lookup.js";
 import { DEFAULT_SENTINEL_DIR } from "./alert-ticket.js";
 import { createOperatorWait } from "./operator-wait.js";
@@ -108,21 +109,6 @@ const SRE_SLACK_CHANNEL = requireEnv(
   "SRE_SLACK_CHANNEL",
   "  The Slack channel ID the agent lives in (e.g. C09MWNB6WL8)."
 );
-// "U123:Leo,U456:Adrien,U789:Ghislain" — the only users the agent listens to,
-// and the only ones who may approve or deny permission requests.
-const SRE_OPERATORS_RAW = requireEnv(
-  "SRE_OPERATORS",
-  '  Format: "U054PDMV69X:Leo,U059X19MH8U:Adrien,U09KNNY8GGJ:Ghislain"'
-);
-
-// Slack user IDs, comma-separated, of the only people whose "yes" applies a runbook
-// (KEDB) change the agent proposed. Each must also be in SRE_OPERATORS. No default: who may
-// change the agent's triage knowledge is never implicit.
-const SRE_KEDB_APPROVERS_RAW = requireEnv(
-  "SRE_KEDB_APPROVERS",
-  '  Slack user IDs, comma-separated, e.g. "U054PDMV69X" (Leo).'
-);
-
 /**
  * An optional integer setting, or exit with an actionable message. A typo here must not
  * quietly turn a timer off (parseInt("5m") is 5, parseInt("") is NaN), and a value outside
@@ -208,19 +194,16 @@ const OPERATOR_FOLLOWUP_MS = msEnv("OPERATOR_FOLLOWUP_MS", 5 * 60 * 1000, 1);
 const REPO_DIR = dirname(dirname(resolve(fileURLToPath(import.meta.url))));
 const DATA_DIR = process.env.SRE_DATA_DIR ?? join(REPO_DIR, "data");
 
+// The operators (the only users the agent listens to, and the only ones who may approve or
+// deny permission requests) and the KEDB approvers come from the tracked channels/operators.json.
+// The old SRE_OPERATORS and SRE_KEDB_APPROVERS variables are refused, so a stale .env cannot differ
+// from what was reviewed.
 let OPERATORS: OperatorRoster;
-try {
-  OPERATORS = parseOperators(SRE_OPERATORS_RAW);
-} catch (err) {
-  console.error(
-    `[slack-sre] ${err instanceof Error ? err.message : String(err)}`
-  );
-  process.exit(1);
-}
-
 let KEDB_APPROVERS: Map<string, string>;
 try {
-  KEDB_APPROVERS = parseApprovers(SRE_KEDB_APPROVERS_RAW, OPERATORS);
+  const stale = staleRosterMessage(process.env);
+  if (stale !== undefined) throw new Error(stale);
+  ({ operators: OPERATORS, kedbApprovers: KEDB_APPROVERS } = loadOperatorConfig());
 } catch (err) {
   console.error(`[slack-sre] ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
@@ -361,6 +344,9 @@ function threadLink(channel: string, ts: string): string {
   return slackPermalink(SLACK_TEAM_URL, channel, ts);
 }
 
+// Bound on reading an alert's retained labels for the escalate tool (escalator.ts).
+const ESCALATION_LABEL_READ_TIMEOUT_MS = 5 * 1000;
+
 // One top-level thread per waiting escalation, re-paged when it goes stale; see escalator.ts.
 const escalator = createEscalator({
   channel: SRE_SLACK_CHANNEL,
@@ -368,42 +354,13 @@ const escalator = createEscalator({
   escalations: activeEscalations,
   persist: persistEscalations,
   poster: slackPoster,
+  // The label an escalation below critical is held to; signoz-webhook retains it (alert-payload-store.ts)
+  labelsOf: createAlertLabelLookup({ payloadDir: join(DATA_DIR, "alert-payloads"), timeoutMs: ESCALATION_LABEL_READ_TIMEOUT_MS }),
   botUserId: () => BOT_USER_ID,
   rememberThread: (ts) => threadOwnership.remember(ts),
   threadLink,
   staleAfter: { criticalMs: ESCALATION_STALE_CRITICAL_MS, otherMs: ESCALATION_STALE_OTHER_MS },
 });
-
-/** The escalate tool's answer, worded so the agent knows what the operators saw. */
-function describeEscalation(outcome: EscalateOutcome): { text: string; isError: boolean } {
-  const thread = JSON.stringify({ channel: outcome.channel, thread_ts: outcome.ts });
-  if (outcome.kind === "posted") {
-    const how = outcome.recovered ? "an earlier attempt that timed out had landed; adopted it" : "posted a new top-level escalation";
-    const replaced = outcome.superseded
-      ? `, re-paging and superseding the waiting thread ${outcome.superseded.ts} (${outcome.superseded.reason}); a reply in either acknowledges`
-      : "";
-    return { text: `escalated: ${how}${replaced}. Post updates in ${thread} with the reply tool.`, isError: false };
-  }
-  switch (outcome.page.status) {
-    case "not_needed":
-      return {
-        text: `already escalated and still waiting for the team, so nothing new was posted; post updates in that thread with the reply tool: ${thread}`,
-        isError: false,
-      };
-    case "sent":
-      return {
-        text: `already escalated and still waiting: your message was posted in that thread with every operator mentioned and broadcast to the channel. Post updates there with the reply tool: ${thread}`,
-        isError: false,
-      };
-    case "failed":
-      return {
-        text:
-          `the escalation thread is waiting, but paging the operators in it failed: ${outcome.page.reason}. ` +
-          `Call escalate again to retry the page (it can repeat a page, never a thread): ${thread}`,
-        isError: true,
-      };
-  }
-}
 
 // -- Operator wait: receipt acknowledgement and follow-up ----------------------
 //
@@ -646,7 +603,7 @@ Message types that arrive automatically:
 type="runbook_*" (feedback, applied, rejected, stale, failed) is about your runbook proposal proposal_id: CLAUDE.md "Learning loop".`;
 
 // Fail loudly if the instructions overrun. The overrun is invisible from the source —
-// SRE_OPERATORS is interpolated, so the roster's length is what decides whether the last
+// The operator roster is interpolated, so the roster's length is what decides whether the last
 // line survives. Refusing to start beats running with instructions the agent never sees.
 const MAX_INSTRUCTION_CHARS = 2048;
 
@@ -662,7 +619,7 @@ if (CHANNEL_INSTRUCTIONS.length > MAX_INSTRUCTION_CHARS) {
       )
   );
   console.error(
-    "[slack-sre] shorten the instructions template, or trim the SRE_OPERATORS display names."
+    "[slack-sre] shorten the instructions template, or trim the operator display names."
   );
   process.exit(1);
 }
@@ -736,8 +693,10 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "string",
             enum: ["critical", "warning", "info"],
             description:
-              "Severity of the impact, which may be above the alert's label: 'critical' @-mentions every operator. " +
-              "Use critical for a prod warning that is user-facing impact or the cause of an outage, with raised_from and raise_reason.",
+              "Severity of the impact: 'critical' @-mentions every operator. May be above the alert's label severity " +
+              "(a prod warning that is user-facing impact or the cause of an outage: pass raised_from and raise_reason). " +
+              "Below the label (page = critical, ticket = warning) it needs lowered_from and lower_reason; a critical that is not provably non-prod is never escalated below critical (the tool refuses it). " +
+              "The label is read from the alert, not from you.",
           },
           raised_from: {
             type: "string",
@@ -747,6 +706,15 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           raise_reason: {
             type: "string",
             description: "Why the impact is worse than the label, e.g. 'disk at 98%, cause of the read-only Postgres outage'. Requires raised_from.",
+          },
+          lowered_from: {
+            type: "string",
+            enum: ["critical", "warning"],
+            description: "The alert's label severity, when you escalate below it; must equal the label. Requires lower_reason. Refused for a prod critical.",
+          },
+          lower_reason: {
+            type: "string",
+            description: "Why the alert deserves less than its label, e.g. 'dev canary, no user impact'. Shown to the operators. Requires lowered_from.",
           },
           environment: {
             type: "string",
@@ -829,36 +797,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
   }
 
-  if (name === "escalate") {
-    const parsed = parseEscalateArgs(args);
-    if ("error" in parsed) {
-      return { content: [{ type: "text" as const, text: parsed.error }], isError: true };
-    }
-    const { request } = parsed;
-
-    // Trivy findings are posted, and paged at most once, by the Trivy channel itself
-    if (isTrivyEscalation(request.alertFingerprint)) {
-      console.error(`[slack-sre] refused a Trivy escalation from the agent: ${request.alertFingerprint} (${request.alertName})`);
-      return {
-        content: [{ type: "text" as const, text: TRIVY_ESCALATION_REFUSED }],
-        isError: true,
-      };
-    }
-
-    try {
-      const outcome = await escalator.escalate(request);
-      const answer = describeEscalation(outcome);
-      console.error(`[slack-sre] escalate ${request.alertFingerprint} (${request.alertName}, ${request.severity}): ${answer.text}`);
-      return { content: [{ type: "text" as const, text: answer.text }], isError: answer.isError };
-    } catch (err) {
-      const text =
-        err instanceof SlackPostRejected
-          ? `escalation failed, nothing was posted: ${err.message}`
-          : `escalation outcome unknown: ${describePostFailure(err)}. Calling escalate again for this fingerprint is ` +
-            `safe: it checks the channel first and never posts a second thread.`;
-      return { content: [{ type: "text" as const, text }], isError: true };
-    }
-  }
+  if (name === "escalate") return runEscalateTool(args, { escalator, log: (line) => console.error(line) });
 
   if (name === "resolve_escalation") {
     const { alert_fingerprint, resolution_message } = args as {
@@ -1247,7 +1186,7 @@ slackApp.message(async ({ message }) => {
 // Start Slack Socket Mode
 await slackApp.start();
 console.error(
-  `[slack-sre] connected to Slack via Socket Mode — channel ${SRE_SLACK_CHANNEL}, operators: ${OPERATOR_ROSTER}`
+  `[slack-sre] connected to Slack via Socket Mode — channel ${SRE_SLACK_CHANNEL}, operators: ${OPERATOR_ROSTER}; KEDB approvers: ${operatorRoster(KEDB_APPROVERS)} (channels/operators.json)`
 );
 
 // -- Escalation nag timer -----------------------------------------------------

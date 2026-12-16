@@ -54,6 +54,13 @@ test("only an alert with no sentinel_class label, and an identity, is holdable",
   assert.equal(isHoldable({ ...alert("a"), startsAt: "" }), false);
 });
 
+test("a critical legacy alert is never held, whatever its other labels; other severities still are", () => {
+  assert.equal(isHoldable(alert("a", { alertname: "x", severity: "critical" })), false);
+  assert.equal(isHoldable(alert("a", { alertname: "x", severity: "critical", environment: "prod" })), false);
+  assert.equal(isHoldable(alert("a", { alertname: "x", severity: "warning" })), true);
+  assert.equal(isHoldable(alert("a", { alertname: "x", severity: "info" })), true);
+});
+
 test("a batch is released once, after the hold, with its alerts and group status", async () => {
   const t = fakeTimers();
   const released: Array<{ alerts: string[]; status: string }> = [];

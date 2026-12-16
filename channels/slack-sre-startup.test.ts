@@ -15,8 +15,6 @@ const SLACK_ENV = {
   SLACK_BOT_TOKEN: "xoxb-test",
   SLACK_APP_TOKEN: "xapp-test",
   SRE_SLACK_CHANNEL: "C0TEST",
-  SRE_OPERATORS: "U1:Leo",
-  SRE_KEDB_APPROVERS: "U1",
 };
 
 function startSlack(env: Record<string, string | undefined>) {

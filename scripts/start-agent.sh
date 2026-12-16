@@ -42,7 +42,7 @@ source "$SRE_DIR/scripts/lib/session-cgroup.sh"
 # stopped, so a restart that could not succeed leaves it as it is. Says so on stderr and to the
 # team channel, then exits 1.
 refuse_start() {
-  local problem="$1" action="$2" running
+  local problem="$1" action="$2" restart="${3:-pm2 restart sre-agent}" running
   if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
     running="The session already running was left as it is, on the code it started with."
   else
@@ -53,7 +53,7 @@ refuse_start() {
 
 *Restart refused:* the agent on ${HOSTNAME} did not restart at $(date -u '+%Y-%m-%d %H:%M UTC'): ${problem}.
 *Impact:* ${running}
-*Action needed:* ${action}, then \`pm2 restart sre-agent\`." \
+*Action needed:* ${action}, then \`${restart}\`." \
     || echo "[start-agent] ERROR: the team channel could not be told that the restart was refused" >&2
   exit 1
 }
@@ -65,6 +65,17 @@ MISSING_SETTINGS="$(missing_channel_settings)"
 if [ -n "$MISSING_SETTINGS" ]; then
   refuse_start ".env does not set ${MISSING_SETTINGS}, which the channels need to start" \
     "add them to \`.env\` on the agent VM (see \`.env.example\`)"
+fi
+
+# The operator roster is the tracked channels/operators.json. The channels exit 1 on a leftover
+# SRE_OPERATORS / SRE_KEDB_APPROVERS (from .env or pm2's saved environment) or an unreadable or
+# invalid file, so run their own check first (see channel-settings.sh). pm2 keeps the environment it
+# was started with, so a plain restart cannot clear a leftover: the reset command can.
+ROSTER_PROBLEM="$(operator_roster_problem)"
+if [ -n "$ROSTER_PROBLEM" ]; then
+  refuse_start "$ROSTER_PROBLEM" \
+    "fix it as the message says (channels/operators.json comes with the release, INSTALL.md \"Deploying a release\")" \
+    "pm2 delete sre-agent && pm2 start ecosystem.config.cjs && pm2 save"
 fi
 
 # Each channel also refuses to start when it cannot append to its log file (channel-log.ts),

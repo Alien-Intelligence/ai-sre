@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { classifyReply, compareSlackTs, lastPostTs, slackPermalink, type InboundMessage } from "./kedb-approval.js";
-import { parseApprovers } from "./kedb-approvers.js";
+import { parseApprovers } from "./operators.js";
 import { sampleProposal } from "./kedb-test-fixtures.js";
 
 const LEO = "U054PDMV69X";
@@ -113,12 +113,13 @@ test("permalinks have Slack's shape, with the thread for a reply", () => {
   );
 });
 
-test("SRE_KEDB_APPROVERS: ids that are operators, named from the roster", () => {
+test("KEDB approvers: ids that are operators, named from the roster", () => {
   const operators = new Map([[LEO, "Leo"], [ADRIEN, "Adrien"]]);
-  assert.deepEqual([...parseApprovers(` ${LEO} `, operators)], [[LEO, "Leo"]]);
-  assert.throws(() => parseApprovers("", operators), /empty/);
-  assert.throws(() => parseApprovers("leo", operators), /not a Slack user ID/);
-  assert.throws(() => parseApprovers("U0NOTANOP", operators), /not in SRE_OPERATORS/);
+  assert.deepEqual([...parseApprovers([LEO], operators)], [[LEO, "Leo"]]);
+  assert.throws(() => parseApprovers([], operators), /at least one KEDB approver/);
+  assert.throws(() => parseApprovers(["leo"], operators), /not a Slack user ID/);
+  assert.throws(() => parseApprovers(["U0NOTANOP"], operators), /U0NOTANOP is not an operator/);
+  assert.throws(() => parseApprovers([LEO, LEO], operators), /listed twice/);
 });
 
 // -- Slack formatting around a reply (2026-10-29) -------------------------------------------

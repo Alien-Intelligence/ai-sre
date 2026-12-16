@@ -4,8 +4,9 @@
 // 363 legacy alert episodes in 7 days ended in under 10 minutes: each cost the session a
 // firing triage and a resolve for nothing. A legacy alert (no `sentinel_class` label) is held
 // for FLAP_HOLD_MS. Its resolve inside that time cancels it, and it never reaches the session.
-// Sentinel alerts (any `sentinel_class`) are never held: journeys and hops carry their own
-// holds in the sentinel, and a real outage must page at once (isHoldable, alert-delivery.ts).
+// Sentinel alerts (any `sentinel_class`) and critical alerts are never held: journeys and hops
+// carry their own holds in the sentinel, and a real outage must page at once (isHoldable,
+// alert-delivery.ts).
 //
 // The held alerts of one notification wait together and are released together, so a Falco
 // burst held for 10 minutes is still one push afterwards (alert-delivery.ts).
@@ -91,9 +92,16 @@ function isStoredBatch(value: unknown): value is Batch {
   );
 }
 
-/** A legacy alert is one with no `sentinel_class` label at all: an empty one still marks a sentinel alert. */
+/**
+ * A legacy alert is one with no `sentinel_class` label at all: an empty one still marks a sentinel alert.
+ * A critical one is never held, legacy or not: 10 minutes of hold is 10 minutes late on a real
+ * outage. Each alert of a mixed group is judged on its own label.
+ */
 export function isHoldable(alert: Pick<AlertmanagerAlert, "labels" | "fingerprint" | "startsAt">): boolean {
-  if (typeof alert.labels === "object" && alert.labels !== null && "sentinel_class" in alert.labels) return false;
+  if (typeof alert.labels === "object" && alert.labels !== null) {
+    if ("sentinel_class" in alert.labels) return false;
+    if (typeof alert.labels.severity === "string" && alert.labels.severity.trim().toLowerCase() === "critical") return false;
+  }
   // Without a fingerprint and startsAt its resolve could never find it: holding it would only delay it
   return typeof alert.fingerprint === "string" && alert.fingerprint.length > 0 && typeof alert.startsAt === "string" && alert.startsAt.length > 0;
 }

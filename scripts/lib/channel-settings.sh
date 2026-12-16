@@ -9,7 +9,8 @@
 # have yet. Checked here first, the missing names go to the log and the team channel, and
 # the session that is running is left alone. Since 0.5.0 the SigNoz channel needs the Rundeck
 # endpoint and token for sentinel's remediable alerts, which a VM upgraded in place lacks too.
-# Since 0.9.0 the Slack channel needs SRE_KEDB_APPROVERS for the runbook learning loop.
+# Since 0.17.0 the operators and the KEDB approvers are not settings any more: they are the tracked
+# channels/operators.json (operator_roster_problem below).
 # Since 0.12.0 the SigNoz channel also files the SDS issue of a ticket-kind alert group (the
 # same Jira credentials the Trivy channel uses).
 #
@@ -21,13 +22,10 @@ REQUIRED_CHANNEL_SETTINGS=(
   SIGNOZ_WEBHOOK_TOKEN
   RUNDECK_URL
   RUNDECK_API_TOKEN
-  # slack-sre; trivy-webhook posts with the same bot, channel and operator roster
+  # slack-sre; trivy-webhook posts with the same bot and channel
   SLACK_BOT_TOKEN
   SLACK_APP_TOKEN
   SRE_SLACK_CHANNEL
-  SRE_OPERATORS
-  # slack-sre: who may approve the agent's runbook (KEDB) proposals (since 0.9.0)
-  SRE_KEDB_APPROVERS
   # trivy-webhook
   TRIVY_WEBHOOK_TOKEN
   JIRA_BASE_URL
@@ -43,4 +41,17 @@ missing_channel_settings() {
     [[ "${!name:-}" =~ [^[:space:]] ]] || missing+=("$name")
   done
   printf '%s' "${missing[*]}"
+}
+
+# operator_roster_problem: what is wrong with the operator roster, empty when it is usable. The
+# roster is the tracked channels/operators.json since 0.17.0. Each channel exits 1 when the file is
+# unreadable or invalid, or while the old SRE_OPERATORS / SRE_KEDB_APPROVERS (or a path override) is
+# set, and start-agent.sh would learn that only after it had killed the working session. So the
+# channels' own check (channels/check-operators.ts: the same loader) runs here first. Needs SRE_DIR,
+# the agent's directory, and bun on PATH.
+operator_roster_problem() {
+  local out
+  if ! out="$(cd "${SRE_DIR:?}" && bun channels/check-operators.ts 2>&1)"; then
+    printf '%s' "${out:-the operator roster check (channels/check-operators.ts) failed without a message}"
+  fi
 }

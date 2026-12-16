@@ -239,9 +239,10 @@ Four things must be in place, or the loop refuses (it never half-works):
 2. **The lint's dependencies** (the loop runs sre-kedb's own `ci/lint.ts` before posting and
    before committing): `cd ~/kedb && npm ci --no-audit --no-fund`. `node_modules` is untracked,
    so the resets keep it; re-run it when sre-kedb's `package-lock.json` changes.
-3. **`SRE_KEDB_APPROVERS`** in `.env`: the Slack user IDs whose `yes` applies a proposal
-   (`U054PDMV69X`, Leo). Each must be in `SRE_OPERATORS`. Required: the Slack channel refuses
-   to start without it, and `start-agent.sh` checks it before stopping the running session.
+3. **`kedb_approvers`** in `channels/operators.json` (not `.env`): the Slack user IDs whose `yes`
+   applies a proposal (`U054PDMV69X`, Leo). Each must be in `operators`. Required: the Slack
+   channel refuses to start without it, and `start-agent.sh` checks the file is there before
+   stopping the running session.
 4. **A read-only sentinel clone**, which an entry's `auto_fix` is checked against
    (`catalog/actions.yaml`, on sentinel's `dev` branch). Add `id_ed25519` as a read deploy key
    on sentinel (project 88114219) like the repositories of §4, then:
@@ -376,7 +377,7 @@ The agent lives in a shared team channel, so it needs channel scopes — not jus
 8. Collect the channel ID (channel → View channel details → bottom of the About tab)
    → this is `SRE_SLACK_CHANNEL`
 9. Collect the Slack user ID of each operator (profile → three dots → Copy member ID)
-   → these make up `SRE_OPERATORS`
+   → these make up `operators` in `channels/operators.json` (see "Operator roster" below)
 
 The channel's startup validation joins a public channel automatically. For a private
 channel, invite the bot by hand: `/invite @claude_sre` in the channel.
@@ -394,7 +395,7 @@ cp .env.example .env
 # SLACK_BOT_TOKEN: from step 6
 # SLACK_APP_TOKEN: from step 6
 # SRE_SLACK_CHANNEL: from step 6 — the channel the agent lives in
-# SRE_OPERATORS: from step 6 — "U123:Leo,U456:Adrien,U789:Ghislain"
+# The operators are NOT in .env: they are channels/operators.json (see "Operator roster" below)
 # GITLAB_TOKEN: group access token with read_api scope (Reporter level)
 # JIRA_BASE_URL / JIRA_USER_EMAIL / JIRA_API_TOKEN: an Atlassian API token for an account
 #   that can create and comment on SDS issues (the Trivy channel files one ticket per image)
@@ -406,11 +407,56 @@ cp .env.example .env
 #   (required by the SigNoz channel; see "Sentinel remediation" below)
 ```
 
-`SRE_SLACK_CHANNEL` and `SRE_OPERATORS` are required — the channel refuses to start
-without them rather than running against the wrong channel or with no allowlist.
+`SRE_SLACK_CHANNEL` is required — the channel refuses to start without it rather than running
+against the wrong channel.
+
+### Operator roster
+
+The operators are the bot's whole access control: the only senders it listens to, who may approve
+its tool calls, and who a critical page @-mentions. They live in the tracked file
+`channels/operators.json` (a tracked path next to the code that loads it; `config/` is gitignored),
+not in `.env`, so every change is an MR and ships with the release:
+
+```json
+{
+  "operators": [{ "slack_user_id": "U0XXXXXXXXX", "name": "Name" }],
+  "kedb_approvers": ["U0XXXXXXXXX"]
+}
+```
+
+Both channels validate it at startup (ID format, unique IDs, `kedb_approvers` a non-empty subset of
+`operators`) and exit 1 on any fault; `channels/operators.test.ts` fails the MR's `node-test` job on
+a malformed file. `SRE_OPERATORS`, `SRE_KEDB_APPROVERS` and `SRE_OPERATORS_FILE` must **not** be set
+any more: the channels refuse to start while any is, so a stale value cannot override the reviewed
+file. `start-agent.sh` runs the channels' own roster check first and refuses the restart (leaving the
+running session alone) when one is set or the deployed file is missing or invalid.
+
+**pm2 keeps the environment it was started with**, and `pm2 restart` reuses it: `ecosystem.config.cjs`
+copies `.env` into it at `pm2 start`. Deleting a line from `.env` therefore does not clear it, and the
+refusal would repeat forever, after a reboot and `pm2 resurrect` too. After editing `.env`, reset pm2:
+
+```bash
+cd ~/sre-agent && pm2 delete sre-agent && pm2 start ecosystem.config.cjs && pm2 save
+```
+
+**Before deploying 0.17.0, delete `SRE_OPERATORS` and `SRE_KEDB_APPROVERS` from the VM's `.env` and run
+that reset** (the deploy's last step below, instead of a plain `pm2 restart`).
+
+**Rolling back to 0.16.1** needs the old variables back: put `SRE_OPERATORS` (`"<id>:<name>,..."`) and
+`SRE_KEDB_APPROVERS` (`"<id>,..."`) in `.env` first (0.16.1 refuses to start without them; take the values
+from `channels/operators.json` of 0.17.0), then reset pm2 so its saved environment carries them:
+`cd ~/sre-agent && pm2 delete sre-agent && pm2 start ecosystem.config.cjs && pm2 save`.
+
+**Offboarding an operator:**
+
+1. MR on `channels/operators.json` removing their entry (and their ID from `kedb_approvers`).
+2. Merge, then deploy the release ("Deploying a release"): the rsync copies the file, `pm2 restart` reloads it.
+3. Verify the startup log line lists the right people: `grep 'connected to Slack' /var/log/sre-agent/channels.log | tail -1`
+   shows `operators: ...; KEDB approvers: ...`, and the person is not in it.
+4. Remove them from the Slack channel and revoke any other access they had (the roster does not do that).
 
 The Trivy channel posts to Slack and Jira itself, so it also requires `SLACK_BOT_TOKEN`,
-`SRE_SLACK_CHANNEL`, `SRE_OPERATORS` and the three `JIRA_*` variables. Without any of them it
+`SRE_SLACK_CHANNEL` and the three `JIRA_*` variables; it pages the same roster. Without any of them it
 refuses to start. `start-agent.sh` checks every setting the channels require before it stops
 the running session: if one is missing it names it in pm2's error log and the team channel,
 leaves the running session as it is, and exits non-zero. **Add the `JIRA_*` variables to an
@@ -858,6 +904,9 @@ rsync -rcn --itemize-changes "$S/export-new/" "${VM}:sre-agent/" | grep -v '^\.d
 ssh "$VM" 'cd sre-agent && npm ls --omit=dev --depth=0 > /dev/null && echo prod-deps-ok'
 
 ssh "$VM" 'pm2 restart sre-agent'   # by name; the session answers /health/session again after about 80 s
+# The release that introduced channels/operators.json (0.17.0) instead needs, after the .env edit
+# (see "Operator roster"), because pm2 reuses its saved environment on restart:
+#   ssh "$VM" 'cd sre-agent && pm2 delete sre-agent && pm2 start ecosystem.config.cjs && pm2 save'
 ```
 
 Run `npm ci` on the VM only when `package-lock.json` changed beyond its `version`. A change under
