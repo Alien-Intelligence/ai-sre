@@ -397,6 +397,14 @@ alerts never called `escalate` at all. These rules exist so that cannot happen a
    label read. If the label cannot be read the call is refused (retry); an alert with no retained
    payload (an escalation with no firing alert behind it) stands at your severity and the post
    says the label is "not verified" (and why).
+   **A legacy critical you escalate gets an SDS ticket.** A critical alert with no `sentinel_class`
+   label (sentinel `page` counts as critical) that you escalate is one you judged real: `escalate` files
+   one SDS issue for it itself (never by hand), keyed on the fingerprint and carrying alertname,
+   cluster, environment and your message as the assessment, and names it in its answer. A repeat
+   while the issue is open is commented on it, one after it was closed is a regression issue; a
+   joined thread files nothing new. Warnings and info stay in Slack, and sentinel-class alerts keep
+   their own ticket path. If the answer says the ticket was NOT filed, the escalation stands: call
+   `escalate` again to retry it. A real critical you do not escalate (noise, flap) gets no ticket.
 3. **Then record it:** `./scripts/incidents.sh mark-escalated --id <incident id>`. The CLI refuses
    `escalated` unless the tool's records show the page: a live escalation of that fingerprint
    that you called `escalate` for in the last 120 min. `--escalation-of <fingerprint>` instead

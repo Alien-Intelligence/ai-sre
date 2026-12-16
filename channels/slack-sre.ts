@@ -45,7 +45,10 @@ import {
   SUPERSEDE_AFTER_MS,
   supersedeOlderThan,
 } from "./escalation-store.js";
-import { createAlertLabelLookup } from "./alert-labels.js";
+import { createAlertLabelLookup, createRetainedAlertLookup } from "./alert-labels.js";
+import { createAlertTicketStore } from "./alert-ticket-store.js";
+import { createAlertTicketer } from "./alert-ticket.js";
+import { createJiraClient, readJiraConfig } from "./jira-client.js";
 import { runEscalateTool } from "./escalate-tool.js";
 import { createEscalator } from "./escalator.js";
 import { dueNag, type NagSettings } from "./escalation-nag.js";
@@ -347,6 +350,22 @@ function threadLink(channel: string, ts: string): string {
 // Bound on reading an alert's retained labels for the escalate tool (escalator.ts).
 const ESCALATION_LABEL_READ_TIMEOUT_MS = 5 * 1000;
 
+// The SDS issue of a legacy critical the session escalates (alert-ticket.ts `ticketLegacy`). Its own
+// record file: signoz-webhook.ts is the only writer of alert-tickets.json. Jira's label, the same
+// ALERT{hash} scheme, is what finds an issue whichever process filed it.
+const JIRA_TIMEOUT_MS = 5 * 1000;
+const alertPayloadsDir = join(DATA_DIR, "alert-payloads");
+const retainedAlertOf = createRetainedAlertLookup({ payloadDir: alertPayloadsDir, timeoutMs: ESCALATION_LABEL_READ_TIMEOUT_MS });
+const legacyTicketStore = createAlertTicketStore({ path: join(DATA_DIR, "legacy-alert-tickets.json") });
+const legacyTicketRecords = legacyTicketStore.load();
+const legacyTicketer = createAlertTicketer({
+  jira: createJiraClient(readJiraConfig(process.env), { timeoutMs: JIRA_TIMEOUT_MS }),
+  records: legacyTicketRecords,
+  persist: () => legacyTicketStore.save(legacyTicketRecords),
+  callTimeoutMs: JIRA_TIMEOUT_MS,
+  budgetMs: 3 * JIRA_TIMEOUT_MS,
+});
+
 // One top-level thread per waiting escalation, re-paged when it goes stale; see escalator.ts.
 const escalator = createEscalator({
   channel: SRE_SLACK_CHANNEL,
@@ -356,7 +375,7 @@ const escalator = createEscalator({
   poster: slackPoster,
   // The label an escalation below critical is held to; signoz-webhook retains it (alert-payload-store.ts)
   log: (line) => console.error(line),
-  labelsOf: createAlertLabelLookup({ payloadDir: join(DATA_DIR, "alert-payloads"), timeoutMs: ESCALATION_LABEL_READ_TIMEOUT_MS }),
+  labelsOf: createAlertLabelLookup({ payloadDir: alertPayloadsDir, timeoutMs: ESCALATION_LABEL_READ_TIMEOUT_MS }),
   botUserId: () => BOT_USER_ID,
   rememberThread: (ts) => threadOwnership.remember(ts),
   threadLink,
@@ -798,7 +817,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     }
   }
 
-  if (name === "escalate") return runEscalateTool(args, { escalator, log: (line) => console.error(line) });
+  if (name === "escalate") {
+    return runEscalateTool(args, { escalator, tickets: { alertOf: retainedAlertOf, ticketer: legacyTicketer }, log: (line) => console.error(line) });
+  }
 
   if (name === "resolve_escalation") {
     const { alert_fingerprint, resolution_message } = args as {

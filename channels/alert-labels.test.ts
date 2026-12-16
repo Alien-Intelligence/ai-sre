@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAlertLabelLookup, labelSeverity } from "./alert-labels.js";
+import { createAlertLabelLookup, createRetainedAlertLookup, labelSeverity } from "./alert-labels.js";
 import { fingerprintDir } from "./alert-payload-store.js";
 
 function store() {
@@ -87,4 +87,33 @@ test("an unreadable payload directory rejects", { skip: process.getuid?.() === 0
     chmodSync(fp, 0o700);
     rmSync(s.dir, { recursive: true });
   }
+});
+
+test("the retained alert comes back as Alertmanager sent it, for the ticket's content", async () => {
+  const s = store();
+  s.keep(
+    "fp1",
+    "1700000000000-000-firing.json",
+    JSON.stringify({
+      alert: {
+        fingerprint: "fp1",
+        labels: { alertname: "Restore Drill Failed", severity: "critical", k8s_cluster_name: "data-cluster-dev", n: 3 },
+        annotations: { summary: "drill failed" },
+        startsAt: "2026-12-15T02:10:00Z",
+        generatorURL: "https://signoz.example/alerts/1",
+      },
+    })
+  );
+  const alertOf = createRetainedAlertLookup({ payloadDir: s.dir, timeoutMs: 5000 });
+
+  assert.deepEqual(await alertOf("fp1"), {
+    status: "firing",
+    labels: { alertname: "Restore Drill Failed", severity: "critical", k8s_cluster_name: "data-cluster-dev" },
+    annotations: { summary: "drill failed" },
+    startsAt: "2026-12-15T02:10:00Z",
+    endsAt: "",
+    generatorURL: "https://signoz.example/alerts/1",
+    fingerprint: "fp1",
+  });
+  assert.equal(await alertOf("never-seen"), undefined);
 });

@@ -10,7 +10,16 @@
 // counts open incidents by. The list is read from the sentinel clone the KEDB already uses
 // (SRE_SENTINEL_DIR) at each use, so a `git pull` of that clone is picked up and an unreadable one
 // is reported on the alert instead of silently filing nothing. Legacy alerts (no sentinel_class)
-// are out of scope: they are held and pushed on their own path.
+// are held and pushed on their own path and are NOT filed here, with one exception below.
+//
+// The exception, Leo's 12-16 rule "ticket critical non-sentinel alerts": a legacy alert whose label
+// severity is critical (a sentinel `page` counts as critical) that the session judged real gets one
+// issue too. The point where the session declares it real is the `escalate` tool, which calls
+// `ticketLegacy` (escalate-tool.ts); warnings and info stay in Slack. It runs in slack-sre.ts, with its
+// own record file, through the same find-or-create below, keyed on the alert's fingerprint instead of
+// a group identity: the same dedup, comment-on-repeat and regression-on-closed rules. A resolve closes
+// nothing: the agent never transitions an issue, a person closes it, and a re-fire after that, escalated
+// again, is a regression issue.
 //
 // One incident, one issue, until it is closed: the same group identity coming back
 // - with no issue: creates one;
@@ -35,6 +44,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import type { AlertmanagerAlert } from "./alert-delivery.js";
+import { labelSeverity } from "./alert-labels.js";
 import type { AlertTicketRecord } from "./alert-ticket-store.js";
 import { adfDocument, JiraError, type JiraClient, type NewJiraIssue } from "./jira-client.js";
 import { withTimeout } from "./with-timeout.js";
@@ -130,6 +140,21 @@ export function scopeLabels(labels: Record<string, string>): string[] {
   return scope.filter(([, value]) => value !== undefined && value !== "").map(([prefix, value]) => `${prefix}:${labelValue(value as string)}`);
 }
 
+/** The scope labels of a legacy alert: c: cluster (k8s_cluster_name), env: environment, each only when it has it. */
+function legacyScopeLabels(labels: Record<string, string>): string[] {
+  const scope: Array<[string, string | undefined]> = [
+    ["c", labels.k8s_cluster_name],
+    ["env", labels.environment],
+  ];
+  return scope.filter(([, value]) => value !== undefined && value !== "").map(([prefix, value]) => `${prefix}:${labelValue(value as string)}`);
+}
+
+function legacySummary(alert: AlertmanagerAlert): string {
+  const cluster = alert.labels.k8s_cluster_name ? ` (${alert.labels.k8s_cluster_name})` : "";
+  const env = alert.labels.environment ? ` [${alert.labels.environment}]` : "";
+  return `${alert.labels.alertname ?? "Alert"}${cluster}${env}`;
+}
+
 function summaryFor(alert: AlertmanagerAlert): string {
   const name = alert.labels.alertname ?? "Alert";
   const scope = scopeLabels(alert.labels)
@@ -147,7 +172,8 @@ export interface AlertTicketerDeps {
   records: Map<string, AlertTicketRecord>;
   /** Writes `records` to disk. @throws when it cannot. */
   persist: () => void;
-  loadKinds: () => Promise<TicketKinds>;
+  /** Sentinel's ticket kinds. Only `ticketFor` needs them: an instance that files legacy criticals alone may omit it. */
+  loadKinds?: () => Promise<TicketKinds>;
   /** The bound on each Jira call (the client's own timeout). */
   callTimeoutMs: number;
   /**
@@ -171,6 +197,23 @@ export interface AlertTicketer {
     alerts: AlertmanagerAlert[],
     options?: { onlyIfUnrecorded?: boolean }
   ): Promise<TicketOutcome | undefined>;
+  /**
+   * The issue for a legacy alert (no sentinel_class) of label severity critical, which the session
+   * judged real and gave `reason` for; undefined, without a Jira call, for any other alert. Keyed on
+   * the alert's fingerprint. Never throws. With `onlyIfUnrecorded` it answers undefined, without a
+   * Jira call, when an issue is already recorded: the escalate tool's retry of a filing that failed.
+   */
+  ticketLegacy(alert: AlertmanagerAlert, reason: string, options?: { onlyIfUnrecorded?: boolean }): Promise<TicketOutcome | undefined>;
+}
+
+/** What the session says about an alert it judged real, added to its issue. */
+interface IssueContext {
+  reason: string;
+}
+
+/** The identity of a legacy alert's issue: its fingerprint, which both Alertmanagers share. */
+export function legacyIdentity(fingerprint: string): string {
+  return JSON.stringify({ legacy: fingerprint });
 }
 
 function errorMessage(err: unknown): string {
@@ -211,12 +254,12 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
     return newest === undefined ? undefined : { issueKey: newest.key, done: newest.done };
   }
 
-  function newIssue(identity: string, label: string, alert: AlertmanagerAlert, regressionOf: string | undefined): NewJiraIssue {
+  function newIssue(identity: string, label: string, alert: AlertmanagerAlert, regressionOf: string | undefined, context: IssueContext | undefined): NewJiraIssue {
     return {
       project: ALERT_JIRA_PROJECT,
       issueType: ALERT_JIRA_ISSUE_TYPE,
-      summary: `${regressionOf === undefined ? "" : "Regression: "}${summaryFor(alert)}`.slice(0, SUMMARY_MAX_CHARS),
-      labels: [label, ...scopeLabels(alert.labels), ...(regressionOf === undefined ? [] : [REGRESSION_LABEL])],
+      summary: `${regressionOf === undefined ? "" : "Regression: "}${context === undefined ? summaryFor(alert) : legacySummary(alert)}`.slice(0, SUMMARY_MAX_CHARS),
+      labels: [label, ...(context === undefined ? scopeLabels(alert.labels) : legacyScopeLabels(alert.labels)), ...(regressionOf === undefined ? [] : [REGRESSION_LABEL])],
       description: adfDocument([
         {
           paragraph:
@@ -228,6 +271,14 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
           bullets: [
             `Alert: ${alert.labels.alertname ?? "unknown"}`,
             `Class / severity: ${alert.labels.sentinel_class ?? "none"} / ${alert.labels.severity ?? "unknown"}`,
+            ...(context === undefined
+              ? []
+              : [
+                  `Cluster: ${alert.labels.k8s_cluster_name ?? "none"}`,
+                  `Environment: ${alert.labels.environment ?? "none"}`,
+                  `Fingerprint: ${alert.fingerprint}`,
+                  `Assessment by the SRE agent (judged real): ${context.reason}`,
+                ]),
             `Firing since: ${alert.startsAt}`,
             `Group: ${identity}`,
             ...(regressionOf === undefined ? [] : [`Regression of: ${regressionOf}`]),
@@ -246,11 +297,11 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
   }
 
   /** Finds the group's latest issue and, when there is none or it is closed, creates the issue the case calls for. */
-  async function place(identity: string, label: string, alert: AlertmanagerAlert, stored: AlertTicketRecord | undefined): Promise<Placed> {
+  async function place(identity: string, label: string, alert: AlertmanagerAlert, stored: AlertTicketRecord | undefined, context: IssueContext | undefined): Promise<Placed> {
     const latest = await latestIssue(label, stored);
     if (latest !== undefined && !latest.done) return { issueKey: latest.issueKey, created: false, regressionOf: undefined };
     const regressionOf = latest?.issueKey;
-    return { issueKey: await jira.createIssue(newIssue(identity, label, alert, regressionOf)), created: true, regressionOf };
+    return { issueKey: await jira.createIssue(newIssue(identity, label, alert, regressionOf, context)), created: true, regressionOf };
   }
 
   /** Links a regression to the issue it regresses. A site without the link type, or a failed link, is a warning: the description names it. */
@@ -267,9 +318,9 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
   }
 
   /** The comment a repeat leaves on the group's open issue. Never a transition. */
-  function recurrenceComment(alerts: AlertmanagerAlert[]) {
+  function recurrenceComment(alerts: AlertmanagerAlert[], context: IssueContext | undefined) {
     return adfDocument([
-      { paragraph: `The condition fired again at ${new Date(now()).toISOString()}.` },
+      { paragraph: `The condition fired again at ${new Date(now()).toISOString()}.${context === undefined ? "" : ` The agent again judged it real: ${context.reason}`}` },
       {
         bullets: alerts.map(
           (alert) => `${alert.labels.alertname ?? "unknown"} (severity ${alert.labels.severity ?? "unknown"}), firing since ${alert.startsAt}, fingerprint ${alert.fingerprint}`
@@ -278,13 +329,13 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
     ]);
   }
 
-  async function file(identity: string, alerts: AlertmanagerAlert[]): Promise<TicketOutcome> {
+  async function file(identity: string, alerts: AlertmanagerAlert[], context?: IssueContext): Promise<TicketOutcome> {
     const label = groupLabel(identity);
     const stored = records.get(identity);
 
     let placed: Placed;
     try {
-      placed = await withTimeout(place(identity, label, alerts[0], stored), budgetMs, `SDS issue for ${label}`);
+      placed = await withTimeout(place(identity, label, alerts[0], stored, context), budgetMs, `SDS issue for ${label}`);
     } catch (err) {
       const cause = errorMessage(err);
       if (stored === undefined) {
@@ -312,7 +363,7 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
       if (linkWarning !== undefined) warnings.push(linkWarning);
     } else if (!placed.created) {
       try {
-        await jira.addComment(placed.issueKey, recurrenceComment(alerts));
+        await jira.addComment(placed.issueKey, recurrenceComment(alerts, context));
       } catch (err) {
         warnings.push(`could not comment on ${placed.issueKey} to record the repeat (${errorMessage(err)})`);
       }
@@ -335,6 +386,11 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
       const candidates = alerts.filter((alert) => alert.status === "firing" && alert.labels.sentinel_class);
       if (candidates.length === 0) return undefined;
 
+      if (loadKinds === undefined) {
+        const reason = "this ticketer was built without sentinel's ticket kinds";
+        log(`[alert-ticket] ERROR: no SDS issue filed: ${reason}`);
+        return { status: "failed", reason };
+      }
       let kinds: TicketKinds;
       try {
         kinds = await loadKinds();
@@ -361,6 +417,23 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
       const running = inflight.get(identity);
       if (running !== undefined) return running;
       const work = file(identity, ticketable).finally(() => inflight.delete(identity));
+      inflight.set(identity, work);
+      return work;
+    },
+
+    async ticketLegacy(alert, reason, options = {}) {
+      if (alert.status !== "firing" || alert.labels.sentinel_class || labelSeverity(alert.labels.severity) !== "critical") return undefined;
+      if (typeof alert.fingerprint !== "string" || alert.fingerprint === "") {
+        const failure = "the alert has no fingerprint, so its issue cannot be keyed";
+        log(`[alert-ticket] ERROR: no SDS issue filed: ${failure}`);
+        return { status: "failed", reason: failure };
+      }
+      const identity = legacyIdentity(alert.fingerprint);
+      if (options.onlyIfUnrecorded && records.has(identity)) return undefined;
+
+      const running = inflight.get(identity);
+      if (running !== undefined) return running;
+      const work = file(identity, [alert], { reason }).finally(() => inflight.delete(identity));
       inflight.set(identity, work);
       return work;
     },

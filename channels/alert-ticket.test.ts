@@ -540,3 +540,117 @@ test("a create that hangs after a successful search ends at the call bound, not 
   assert.match(outcome?.status === "failed" ? outcome.reason : "", /Jira create issue timed out after 20 ms/);
   assert.equal(records.size, 0);
 });
+
+// -- Critical alerts with no sentinel_class (Leo, 12-16: "ticket critical non-sentinel alerts") ----
+//
+// Alert 136ef62118500e17 was a legacy critical the session judged real and escalated on 12-15, and
+// it left no SDS issue. The escalate tool, which is where the session declares an alert real, files
+// one through this same ticketer, keyed on the alert's fingerprint.
+
+const FP = "136ef62118500e17";
+
+function legacyAlert(labels: Record<string, string | undefined> = {}, overrides: Partial<AlertmanagerAlert> = {}): AlertmanagerAlert {
+  const merged: Record<string, string | undefined> = {
+    alertname: "Data Plane Backups: Restore Drill Failed",
+    severity: "critical",
+    k8s_cluster_name: "data-cluster-dev",
+    dataplane: "27",
+    k8s_namespace_name: "data-cluster-dev",
+    ...labels,
+  };
+  const defined = Object.fromEntries(Object.entries(merged).filter(([, value]) => value !== undefined)) as Record<string, string>;
+  return {
+    status: "firing",
+    labels: defined,
+    annotations: { summary: "the nightly restore drill failed" },
+    startsAt: "2026-12-15T02:10:00Z",
+    endsAt: "0001-01-01T00:00:00Z",
+    fingerprint: FP,
+    ...overrides,
+  };
+}
+
+const REASON = "restore drill fails on the dev plane since the 12-14 backup change; backups themselves are fine";
+
+test("a legacy critical the session judged real gets exactly one issue, with the alert, scope and the session's reason", async () => {
+  const jira = fakeJira();
+  const { ticketer: t, records } = ticketer(jira);
+
+  const first = filed(await t.ticketLegacy(legacyAlert(), REASON));
+  const second = await t.ticketLegacy(legacyAlert(), REASON, { onlyIfUnrecorded: true });
+
+  assert.equal(first.created, true);
+  assert.equal(second, undefined, "a second call files nothing");
+  assert.equal(jira.created.length, 1);
+  assert.deepEqual(jira.calls, ["search", "createIssue"], "no Jira call after the first filing");
+  assert.equal(jira.calls.filter((call) => call === "createIssue").length, 1);
+  const [issue] = jira.created;
+  assert.match(issue.summary, /Data Plane Backups: Restore Drill Failed/);
+  assert.match(issue.summary, /data-cluster-dev/);
+  assert.equal(issue.labels.filter((label) => label.startsWith("ALERT{")).length, 1);
+  assert.ok(issue.labels.includes("c:data-cluster-dev"), issue.labels.join(","));
+  const text = JSON.stringify(issue.description);
+  for (const expected of [FP, "Data Plane Backups: Restore Drill Failed", "data-cluster-dev", REASON, "critical"]) assert.ok(text.includes(expected), `${expected} in ${text}`);
+  assert.equal(records.size, 1);
+});
+
+test("the legacy issue is keyed on the fingerprint: another alert gets its own, a repeat while open comments, a closed one is a regression", async () => {
+  const jira = fakeJira();
+  const { ticketer: t } = ticketer(jira);
+  await t.ticketLegacy(legacyAlert(), REASON);
+  await t.ticketLegacy(legacyAlert({}, { fingerprint: "ffff000011112222" }), REASON);
+  assert.equal(jira.created.length, 2);
+  assert.notDeepEqual(jira.created[0].labels, jira.created[1].labels);
+
+  const open = fakeJira({ open: [{ key: "SDS-7", summary: "", done: false }] });
+  const again = filed(await ticketer(open).ticketer.ticketLegacy(legacyAlert(), REASON));
+  assert.equal(again.created, false);
+  assert.equal(open.created.length, 0);
+  assert.equal(open.comments[0].key, "SDS-7");
+  assert.ok(open.comments[0].text.includes(REASON));
+
+  const closed = fakeJira({ open: [{ key: "SDS-7", summary: "", done: true }] });
+  const regression = filed(await ticketer(closed).ticketer.ticketLegacy(legacyAlert(), REASON));
+  assert.equal(regression.regressionOf, "SDS-7");
+  assert.ok(closed.created[0].labels.includes("regression"));
+});
+
+test("a legacy warning or info, even judged real, gets no issue and costs no Jira call; a page is a critical, a ticket a warning", async () => {
+  const jira = fakeJira();
+  const { ticketer: t } = ticketer(jira);
+
+  for (const severity of ["warning", "info", "ticket", "sev1"]) assert.equal(await t.ticketLegacy(legacyAlert({ severity }), REASON), undefined, severity);
+  assert.equal(await t.ticketLegacy(legacyAlert({ severity: undefined }), REASON), undefined);
+  assert.deepEqual(jira.calls, []);
+
+  filed(await t.ticketLegacy(legacyAlert({ severity: "page" }), REASON));
+  assert.equal(jira.created.length, 1);
+});
+
+test("a sentinel-class alert keeps its own path: ticketLegacy never files it", async () => {
+  const jira = fakeJira();
+  const { ticketer: t } = ticketer(jira);
+
+  assert.equal(await t.ticketLegacy(legacyAlert({ sentinel_class: "journey" }), REASON), undefined);
+  assert.deepEqual(jira.calls, []);
+});
+
+test("a Jira failure is a failed outcome, logged as an error, never a throw; retrying files it", async () => {
+  let down = true;
+  const jira = fakeJira({
+    search: async () => {
+      if (down) throw new JiraError("search", 503, "unavailable");
+      return [];
+    },
+  });
+  const { ticketer: t, logs } = ticketer(jira);
+
+  const failed = await t.ticketLegacy(legacyAlert(), REASON);
+  assert.equal(failed?.status, "failed");
+  assert.match(failed?.status === "failed" ? failed.reason : "", /503/);
+  assert.ok(logs.some((line) => /ERROR/.test(line) && /503/.test(line)), logs.join("\n"));
+
+  down = false;
+  const retried = filed(await t.ticketLegacy(legacyAlert(), REASON, { onlyIfUnrecorded: true }));
+  assert.equal(retried.created, true);
+});

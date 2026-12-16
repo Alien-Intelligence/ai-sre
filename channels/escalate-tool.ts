@@ -5,8 +5,10 @@
 // is a result with `isError` that the model reads and acts on. Nothing here throws, because a
 // throw aborts the turn and the model never learns why nothing was posted.
 
+import type { AlertmanagerAlert } from "./alert-delivery.js";
+import type { AlertTicketer, TicketOutcome } from "./alert-ticket.js";
 import { isTrivyEscalation, TRIVY_ESCALATION_REFUSED } from "./escalation-policy.js";
-import { parseEscalateArgs, type EscalateOutcome, type EscalateRefusal, type Escalator } from "./escalator.js";
+import { parseEscalateArgs, type EscalateOutcome, type EscalateRefusal, type EscalateRequest, type Escalator } from "./escalator.js";
 import { describePostFailure, SlackPostRejected } from "./slack-poster.js";
 
 export interface EscalateToolResult {
@@ -16,6 +18,15 @@ export interface EscalateToolResult {
 
 export interface EscalateToolDeps {
   escalator: Pick<Escalator, "escalate">;
+  /**
+   * An escalation is the session declaring the alert real. A legacy critical (no sentinel_class) then
+   * gets an SDS issue (alert-ticket.ts `ticketLegacy`); `alertOf` reads the alert as retained by the
+   * webhook channel, rejecting when it cannot be read and answering undefined when none is kept.
+   */
+  tickets: {
+    alertOf: (alertFingerprint: string) => Promise<AlertmanagerAlert | undefined>;
+    ticketer: Pick<AlertTicketer, "ticketLegacy">;
+  };
   log: (line: string) => void;
 }
 
@@ -55,6 +66,35 @@ export function describeEscalation(outcome: EscalateOutcome | EscalateRefusal): 
   }
 }
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Files the SDS issue of a legacy critical the session just escalated, and returns what to add to
+ * the tool's answer: the issue, or why there is none. An escalation that was posted is never undone
+ * or hidden by a ticket that failed: the failure is logged and told to the session, which can call
+ * escalate again to retry (a joined thread files only when no issue is recorded yet).
+ */
+async function ticketNote(request: EscalateRequest, outcome: EscalateOutcome, deps: EscalateToolDeps): Promise<string> {
+  const retry = outcome.kind === "deduplicated";
+  let ticket: TicketOutcome | undefined;
+  try {
+    const alert = await deps.tickets.alertOf(request.alertFingerprint);
+    if (alert === undefined) return "";
+    ticket = await deps.tickets.ticketer.ticketLegacy(alert, request.message, retry ? { onlyIfUnrecorded: true } : undefined);
+  } catch (err) {
+    ticket = { status: "failed", reason: errorMessage(err) };
+  }
+  if (ticket === undefined) return "";
+  if (ticket.status === "failed") {
+    deps.log(`[slack-sre] ERROR: escalated ${request.alertFingerprint} but its SDS ticket was not filed: ${ticket.reason}`);
+    return ` The SDS ticket was NOT filed: ${ticket.reason}. The escalation stands; call escalate again to retry the ticket.`;
+  }
+  const what = ticket.regressionOf !== undefined ? `regression ${ticket.issueKey} of ${ticket.regressionOf}` : ticket.created ? `filed ${ticket.issueKey}` : `commented on ${ticket.issueKey}`;
+  return ` SDS ticket ${what}: ${ticket.url}.${ticket.warning === undefined ? "" : ` Warning: ${ticket.warning}.`}`;
+}
+
 /** Runs one escalate call. Always resolves to a result. */
 export async function runEscalateTool(args: unknown, deps: EscalateToolDeps): Promise<EscalateToolResult> {
   const parsed = parseEscalateArgs(args);
@@ -70,6 +110,7 @@ export async function runEscalateTool(args: unknown, deps: EscalateToolDeps): Pr
   try {
     const outcome = await deps.escalator.escalate(request);
     const answer = describeEscalation(outcome);
+    if (outcome.kind !== "refused") answer.text += await ticketNote(request, outcome, deps);
     deps.log(`[slack-sre] escalate ${request.alertFingerprint} (${request.alertName}, ${request.severity}): ${answer.text}`);
     return result(answer.text, answer.isError);
   } catch (err) {

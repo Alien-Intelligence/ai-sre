@@ -7,6 +7,7 @@
 
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { AlertmanagerAlert } from "./alert-delivery.js";
 import { fingerprintDir } from "./alert-payload-store.js";
 import { SEVERITIES, type Severity } from "./escalation-store.js";
 import { withTimeout } from "./with-timeout.js";
@@ -41,20 +42,20 @@ export interface AlertLabelLookupOptions {
 
 const FIRING_FILE = /^\d+-\d+-firing\.json$/;
 
-function labelOf(labels: Record<string, unknown>, key: string): string | undefined {
-  const value = labels[key];
-  return typeof value === "string" ? value : undefined;
+function stringFields(value: unknown): Record<string, string> {
+  if (typeof value !== "object" || value === null) return {};
+  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
 }
 
 /**
- * The labels of the newest retained firing of `fingerprint`, or undefined when none is kept
- * (never pushed, or past the 7 days). Rejects when the directory or the file cannot be read:
- * that is not the same as none being kept.
+ * The newest retained firing of `fingerprint` as Alertmanager sent it, or undefined when none is
+ * kept (never pushed, or past the 7 days). Rejects when the directory or the file cannot be read or
+ * is not an alert: that is not the same as none being kept.
  */
-export function createAlertLabelLookup(options: AlertLabelLookupOptions): LabelsOf {
+export function createRetainedAlertLookup(options: AlertLabelLookupOptions): (fingerprint: string) => Promise<AlertmanagerAlert | undefined> {
   const { payloadDir, timeoutMs } = options;
 
-  async function read(fingerprint: string): Promise<AlertLabels | undefined> {
+  async function read(fingerprint: string): Promise<AlertmanagerAlert | undefined> {
     const dir = join(payloadDir, fingerprintDir(fingerprint));
     let names: string[];
     try {
@@ -69,11 +70,30 @@ export function createAlertLabelLookup(options: AlertLabelLookupOptions): Labels
 
     const record: unknown = JSON.parse(await readFile(join(dir, newest), "utf8"));
     const alert = typeof record === "object" && record !== null && "alert" in record ? record.alert : undefined;
-    const labels = typeof alert === "object" && alert !== null && "labels" in alert ? alert.labels : undefined;
-    if (typeof labels !== "object" || labels === null) throw new Error(`${newest} holds no alert labels`);
-    const raw = labels as Record<string, unknown>;
-    return { severity: labelOf(raw, "severity"), environment: labelOf(raw, "environment"), cluster: labelOf(raw, "k8s_cluster_name") };
+    if (typeof alert !== "object" || alert === null || !("labels" in alert) || typeof alert.labels !== "object" || alert.labels === null) {
+      throw new Error(`${newest} holds no alert labels`);
+    }
+    const raw = alert as Record<string, unknown>;
+    return {
+      status: "firing",
+      labels: stringFields(raw.labels),
+      annotations: stringFields(raw.annotations),
+      startsAt: typeof raw.startsAt === "string" ? raw.startsAt : "",
+      endsAt: typeof raw.endsAt === "string" ? raw.endsAt : "",
+      ...(typeof raw.generatorURL === "string" ? { generatorURL: raw.generatorURL } : {}),
+      fingerprint: typeof raw.fingerprint === "string" ? raw.fingerprint : fingerprint,
+    };
   }
 
-  return (fingerprint) => withTimeout(read(fingerprint), timeoutMs, "reading the retained alert labels");
+  return (fingerprint) => withTimeout(read(fingerprint), timeoutMs, "reading the retained alert");
+}
+
+/** The labels of the newest retained firing of a fingerprint, or undefined when none is kept. Rejects on a read failure. */
+export function createAlertLabelLookup(options: AlertLabelLookupOptions): LabelsOf {
+  const alertOf = createRetainedAlertLookup(options);
+  return async (fingerprint) => {
+    const alert = await alertOf(fingerprint);
+    if (alert === undefined) return undefined;
+    return { severity: alert.labels.severity, environment: alert.labels.environment, cluster: alert.labels.k8s_cluster_name };
+  };
 }
