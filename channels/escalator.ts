@@ -114,6 +114,8 @@ export interface EscalatorDeps {
   poster: SlackPoster;
   /** The alert's labels from its retained payload, to hold an escalation below critical to its label. */
   labelsOf: LabelsOf;
+  /** One line to the channel log, e.g. when an escalation could not be checked against its label. Never carries the message. */
+  log: (line: string) => void;
   /** The bot's own user id, whose messages the history lookup matches. */
   botUserId: () => string;
   /** Marks a thread as the agent's, so replies in it reach the session. */
@@ -306,7 +308,7 @@ function hasThread(record: Escalation): record is ThreadedEscalation {
 }
 
 export function createEscalator(deps: EscalatorDeps): Escalator {
-  const { channel, operatorMentions, escalations, persist, poster, labelsOf, botUserId, rememberThread, threadLink, staleAfter, now = Date.now } = deps;
+  const { channel, operatorMentions, escalations, persist, poster, labelsOf, log, botUserId, rememberThread, threadLink, staleAfter, now = Date.now } = deps;
   // fingerprint → the escalation in flight, so two concurrent calls cannot both post
   const inFlight = new Map<string, Promise<EscalateOutcome>>();
   // fingerprint → when a post whose outcome is unknown was attempted
@@ -423,6 +425,12 @@ export function createEscalator(deps: EscalatorDeps): Escalator {
     return postNew(request, { record: previous, reason });
   }
 
+  /** The request as it stands, noted as unchecked in the post, and logged: the session's severity is then unchecked. */
+  function unverified(request: EscalateRequest, note: string): { request: EscalateRequest } {
+    log(`[escalator] label severity not verified for ${request.alertFingerprint}: session severity ${request.severity}; ${note}`);
+    return { request: { ...request, labelNote: note } };
+  }
+
   /** Holds an escalation below critical to its alert's label; the request to post, or why it is refused. */
   async function checkAgainstLabel(request: EscalateRequest): Promise<{ request: EscalateRequest } | EscalateRefusal> {
     // A critical request cannot be a lowering, and must never wait on the label read
@@ -438,12 +446,11 @@ export function createEscalator(deps: EscalatorDeps): Escalator {
           `so an escalation below critical cannot be checked against it. Retry, or escalate as critical if the impact is critical.`
       );
     }
-    if (labels === undefined) return { request: { ...request, labelNote: "no firing alert is recorded for this fingerprint" } };
+    if (labels === undefined) return unverified(request, "no firing alert is recorded for this fingerprint");
     const label = labelSeverity(labels.severity);
     if (label === undefined) {
       const raw = escapeSlackText((labels.severity ?? "").slice(0, 40));
-      const note = labels.severity === undefined ? "the alert has no severity label" : `the alert's severity label "${raw}" is not one this tool compares`;
-      return { request: { ...request, labelNote: note } };
+      return unverified(request, labels.severity === undefined ? "the alert has no severity label" : `the alert's severity label "${raw}" is not one this tool compares`);
     }
 
     if (request.loweredFrom && request.loweredFrom.severity !== label) {

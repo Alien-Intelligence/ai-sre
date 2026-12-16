@@ -58,6 +58,7 @@ function harness(options: { postDelay?: Promise<void>; behaviours?: PostBehaviou
   const lookups: Array<{ needle: string; oldestMs: number }> = [];
   const remembered: string[] = [];
   const labelReads: string[] = [];
+  const logs: string[] = [];
   const escalations = new Map<string, Escalation>();
   let persisted = 0;
   const poster: SlackPoster = {
@@ -90,6 +91,7 @@ function harness(options: { postDelay?: Promise<void>; behaviours?: PostBehaviou
     rememberThread: (thread) => remembered.push(thread),
     threadLink: (ch, thread) => `https://alien.slack.com/archives/${ch}/p${thread.replace(".", "")}`,
     staleAfter: { criticalMs: STALE_CRITICAL, otherMs: STALE_OTHER },
+    log: (line) => logs.push(line),
     labelsOf: async (fingerprint) => {
       labelReads.push(fingerprint);
       if (options.labels instanceof Error) throw options.labels;
@@ -98,6 +100,7 @@ function harness(options: { postDelay?: Promise<void>; behaviours?: PostBehaviou
     now: () => clock,
   });
   return {
+    logs,
     labelReads,
     escalator,
     escalations,
@@ -732,4 +735,25 @@ test("a verified escalation carries no unverified note", async () => {
   await h.escalator.escalate(request({ severity: "warning", environment: "dev" }));
 
   assert.doesNotMatch(h.posts[0].text, /not verified/);
+});
+
+// -- An escalation whose label could not be checked is logged ---------------------------------------
+
+test("an unverified label is logged with the fingerprint, the session severity and the reason; a verified one is not", async () => {
+  const none = harness({ labels: undefined });
+  await none.escalator.escalate(request({ severity: "warning", environment: "dev" }));
+  const unknown = harness({ labels: { severity: "sev1" } });
+  await unknown.escalator.escalate(request({ severity: "info", environment: "dev" }));
+  const missing = harness({ labels: { environment: "dev" } });
+  await missing.escalator.escalate(request({ severity: "info", environment: "dev" }));
+  const verified = harness({ labels: { severity: "warning", environment: "dev" } });
+  await verified.escalator.escalate(request({ severity: "warning", environment: "dev" }));
+
+  assert.equal(none.logs.length, 1);
+  assert.match(none.logs[0], new RegExp(`${FP}.*session severity warning.*no firing alert is recorded`));
+  assert.match(unknown.logs[0], /session severity info.*"sev1"/);
+  assert.match(missing.logs[0], /no severity label/);
+  assert.deepEqual(verified.logs, []);
+  // The log line never carries the message, which can quote secrets
+  assert.doesNotMatch(none.logs[0], /5xx above 5%/);
 });

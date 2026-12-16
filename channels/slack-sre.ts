@@ -355,6 +355,7 @@ const escalator = createEscalator({
   persist: persistEscalations,
   poster: slackPoster,
   // The label an escalation below critical is held to; signoz-webhook retains it (alert-payload-store.ts)
+  log: (line) => console.error(line),
   labelsOf: createAlertLabelLookup({ payloadDir: join(DATA_DIR, "alert-payloads"), timeoutMs: ESCALATION_LABEL_READ_TIMEOUT_MS }),
   botUserId: () => BOT_USER_ID,
   rememberThread: (ts) => threadOwnership.remember(ts),
