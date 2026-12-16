@@ -8,8 +8,10 @@
 // The escalations belong to slack-sre.ts, a separate process: it holds them in memory and writes
 // data/slack-escalations.json (escalation-store.ts). This channel only reads that file, one
 // read per resolve, and never writes it, because a write here would be overwritten by the
-// next one from slack-sre. It does not stop the escalation's nag timer for the same reason:
-// the nag stops when an operator replies or the agent calls resolve_escalation, as before.
+// next one from slack-sre. It does not stop the nag timer itself for the same reason: the
+// resolve is recorded in data/alert-firing.json (alert-firing-state.ts, which this channel
+// writes before it answers), and slack-sre's nag loop reads that file and stops nagging an
+// escalation whose alert resolved (escalation-nag.ts).
 //
 // Posting uses the same bot as slack-sre.ts, through the same bounded, single-attempt poster
 // (slack-poster.ts).
@@ -51,24 +53,35 @@ export function findLiveThread(escalations: Map<string, Escalation>, fingerprint
   };
 }
 
-/** The in-thread message. Everything that came from the sender is escaped, so it cannot mention anyone. */
-export function resolvedText(thread: LiveThread, alert: AlertmanagerAlert): string {
-  const endedAt = alert.endsAt && !alert.endsAt.startsWith("0001-") ? ` at ${escapeSlackText(alert.endsAt)}` : "";
-  return `:white_check_mark: *Resolved*: alert *${escapeSlackText(thread.alertName)}* [${escapeSlackText(thread.environment.toUpperCase())}] cleared${endedAt}. Posted by the alert channel, no investigation was run.`;
+/**
+ * When the alert resolved: its endsAt, or the time this resolve was received when the sender gave
+ * none (a zero endsAt) or one that is not a date. Always an ISO time in UTC, so nothing the
+ * sender wrote reaches the message.
+ */
+function resolvedAtIso(alert: AlertmanagerAlert, receivedAt: number): string {
+  const ended = alert.endsAt && !alert.endsAt.startsWith("0001-") ? Date.parse(alert.endsAt) : Number.NaN;
+  return new Date(Number.isFinite(ended) ? ended : receivedAt).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+/** The in-thread message: the last post of a resolved escalation's thread, with the time it resolved. */
+export function resolvedText(thread: LiveThread, alert: AlertmanagerAlert, receivedAt: number): string {
+  return `:white_check_mark: *Resolved*: alert *${escapeSlackText(thread.alertName)}* [${escapeSlackText(thread.environment.toUpperCase())}] resolved at ${resolvedAtIso(alert, receivedAt)} (UTC). No more reminders will be sent for this escalation. Posted by the alert channel, no investigation was run.`;
 }
 
 export interface ResolvedReplierOptions {
   /** Reads the escalations slack-sre.ts persisted. Called once per resolve. */
   loadEscalations: () => Map<string, Escalation>;
   poster: SlackPoster;
+  /** Injectable clock: the time a resolve without a usable endsAt is taken to have happened. */
+  now?: () => number;
 }
 
 export function createResolvedReplier(options: ResolvedReplierOptions): ResolvedReplier {
-  const { loadEscalations, poster } = options;
+  const { loadEscalations, poster, now = Date.now } = options;
   return {
     find: (fingerprint) => findLiveThread(loadEscalations(), fingerprint),
     async reply(thread, alert) {
-      await poster.post({ channel: thread.channel, thread_ts: thread.threadTs, text: resolvedText(thread, alert) });
+      await poster.post({ channel: thread.channel, thread_ts: thread.threadTs, text: resolvedText(thread, alert, now()) });
     },
   };
 }

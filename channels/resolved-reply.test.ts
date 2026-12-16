@@ -80,13 +80,14 @@ test("a failed post rejects, so the caller can fall back", async () => {
 
 test("the text escapes what the sender wrote, so a payload cannot mention anyone", () => {
   const thread = { channel: "C", threadTs: "1", alertName: "<!channel> down", environment: "prod" };
-  const text = resolvedText(thread, alert({ endsAt: "<@U1>" }));
+  const text = resolvedText(thread, alert({ endsAt: "<@U1>" }), Date.parse("2026-10-28T09:10:00Z"));
 
   assert.doesNotMatch(text, /<!channel>|<@U1>/);
   assert.match(text, /&lt;!channel&gt; down/);
+  assert.match(text, /resolved at 2026-10-28T09:10:00Z/, "an endsAt that is not a date is replaced by the receipt time");
 });
 
-test("a zero endsAt (still-open alert) leaves the time out", () => {
+test("a zero endsAt (still-open alert) takes the time the resolve was received", () => {
   const thread = { channel: "C", threadTs: "1", alertName: "x", environment: "dev" };
-  assert.doesNotMatch(resolvedText(thread, alert({ endsAt: "0001-01-01T00:00:00Z" })), / at /);
+  assert.match(resolvedText(thread, alert({ endsAt: "0001-01-01T00:00:00Z" }), Date.parse("2026-10-28T09:10:00Z")), /resolved at 2026-10-28T09:10:00Z \(UTC\)/);
 });

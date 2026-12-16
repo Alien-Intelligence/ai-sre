@@ -8,8 +8,16 @@
 //   digest instead (escalation-digest.ts);
 // - a critical one keeps nagging in its thread, and in prod every `broadcastEvery`-th nag is
 //   also sent to the channel, so it shows up for people who are not in the thread;
-// - a superseded or acknowledged one, and a Trivy finding, is never nagged.
+// - a superseded or acknowledged one, a Trivy finding, and one whose alert has resolved, is never
+//   nagged.
+//
+// "Resolved" is known to signoz-webhook.ts, a separate process, not to the nag loop that runs here
+// in slack-sre.ts. The webhook never writes the escalation file (slack-sre's next save would
+// overwrite it); it records every firing and resolve in data/alert-firing.json
+// (alert-firing-state.ts), which it alone writes and this loop only reads. The loop asks that
+// state, so the resolve is durable, survives a restart, and cannot be clobbered by either side.
 
+import type { AlertState, FiringLookup } from "./alert-firing-state.js";
 import { isTrivyEscalation } from "./escalation-policy.js";
 import type { Escalation } from "./escalation-store.js";
 
@@ -52,9 +60,27 @@ export function isNagged(escalation: Escalation): boolean {
   );
 }
 
+/**
+ * The alert state that ended this escalation's firing, or undefined when it did not end.
+ *
+ * Resolved means: the alert's latest delivery is a resolve, heard after the escalation was last
+ * requested (`lastRequestedAt`). A resolve heard before it belongs to an earlier firing, and the
+ * escalate tool was called about a later one. A firing after the resolve starts a new run, the
+ * state is then "firing" again and the escalation nags as before; a spurious resolve (bug 193)
+ * is undone the same way by the firing's next re-send. Not known (the fingerprint is absent
+ * from the state) is never "resolved": the escalation keeps nagging.
+ */
+export function resolvedAlertState(escalation: Escalation, firing: FiringLookup): (AlertState & { resolvedAt: number }) | undefined {
+  const state = firing(escalation.alertFingerprint);
+  if (state === undefined || state.status !== "resolved" || state.resolvedAt === undefined) return undefined;
+  if (state.resolvedAt <= escalation.lastRequestedAt) return undefined;
+  return { ...state, resolvedAt: state.resolvedAt };
+}
+
 /** The nag due for `escalation` at `now`, or undefined when none is. Changes nothing. */
-export function dueNag(escalation: Escalation, now: number, settings: NagSettings): Nag | undefined {
+export function dueNag(escalation: Escalation, now: number, settings: NagSettings, firing: FiringLookup): Nag | undefined {
   if (!isNagged(escalation)) return undefined;
+  if (resolvedAlertState(escalation, firing) !== undefined) return undefined;
 
   // Once maxAgentNags is reached, only Slack-nag at a slower cadence: the agent's context
   // window is not spent on a team that is offline.

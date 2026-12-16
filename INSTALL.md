@@ -558,7 +558,11 @@ delete (a deleted `alert-dedupe.json` costs one re-push per still-firing alert; 
 held dedupe keys, 7 days) and `alert-held.json` (the legacy alerts in their 10-minute hold,
 re-armed or released at startup). It answers a resolve in its escalation thread with
 `SLACK_BOT_TOKEN`, reading `data/slack-escalations.json`; without the token it logs an error
-and sends such a resolve to the session instead.
+and sends such a resolve to the session instead. The resolve is also what stops the escalation's
+reminders: the channel records it in `data/alert-firing.json` and slack-sre's nag loop reads that
+file each minute (it logs `not nagging <fingerprint>: its alert resolved at <time>` once), so a
+resolved critical escalation is never nagged again until the alert fires anew. Nothing else is
+written to `data/slack-escalations.json` by this channel.
 
 What ops must provide:
 
