@@ -93,6 +93,7 @@ async function ticketNote(request: EscalateRequest, outcome: EscalateOutcome, de
     deps.log(`[slack-sre] ERROR: escalated ${request.alertFingerprint} but its SDS ticket was not filed: ${ticket.reason}`);
     return ` The SDS ticket was NOT filed: ${ticket.reason}. The escalation stands; call escalate again to retry the ticket.`;
   }
+  if (ticket.alreadyFiled) return ` SDS ticket ${ticket.issueKey} was already filed for this firing: ${ticket.url}.`;
   const what = ticket.regressionOf !== undefined ? `regression ${ticket.issueKey} of ${ticket.regressionOf}` : ticket.created ? `filed ${ticket.issueKey}` : `commented on ${ticket.issueKey}`;
   return ` SDS ticket ${what}: ${ticket.url}.${ticket.warning === undefined ? "" : ` Warning: ${ticket.warning}.`}`;
 }

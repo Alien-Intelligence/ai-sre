@@ -15,6 +15,8 @@ export interface AlertTicketRecord {
   label: string; // the ALERT{<hash>} Jira label that finds the issue
   issueKey: string; // SDS-<n>
   recordedAt: number;
+  /** The startsAt of the firing the issue was last filed or commented for; set for legacy criticals, which tell a repeat of that firing from a new one. */
+  startsAt?: string;
 }
 
 export interface AlertTicketStoreOptions {
@@ -41,7 +43,8 @@ function isRecord(value: unknown): value is AlertTicketRecord {
     candidate.identity !== "" &&
     typeof candidate.label === "string" &&
     typeof candidate.issueKey === "string" &&
-    typeof candidate.recordedAt === "number"
+    typeof candidate.recordedAt === "number" &&
+    (candidate.startsAt === undefined || typeof candidate.startsAt === "string")
   );
 }
 
@@ -87,7 +90,13 @@ export function createAlertTicketStore(options: AlertTicketStoreOptions): AlertT
           dropped++;
           continue;
         }
-        restored.set(entry.identity, { identity: entry.identity, label: entry.label, issueKey: entry.issueKey, recordedAt: entry.recordedAt });
+        restored.set(entry.identity, {
+          identity: entry.identity,
+          label: entry.label,
+          issueKey: entry.issueKey,
+          recordedAt: entry.recordedAt,
+          ...(entry.startsAt === undefined ? {} : { startsAt: entry.startsAt }),
+        });
       }
       if (dropped > 0) console.error(`[alert-ticket-store] dropped ${dropped} stale or malformed record(s) from ${path}`);
 

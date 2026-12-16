@@ -654,3 +654,59 @@ test("a Jira failure is a failed outcome, logged as an error, never a throw; ret
   const retried = filed(await t.ticketLegacy(legacyAlert(), REASON, { onlyIfUnrecorded: true }));
   assert.equal(retried.created, true);
 });
+
+// -- One firing, one issue occurrence -------------------------------------------------------------
+//
+// The usual order is: the session logs the incident real, the sweep files, then escalate posts. The
+// escalate call is not told the issue exists, so it must recognise the firing it already filed for.
+
+test("the same firing escalated after the sweep filed it adds no comment and no issue; the answer says it was already filed", async () => {
+  const jira = fakeJira();
+  const { ticketer: t } = ticketer(jira);
+  filed(await t.ticketLegacy(legacyAlert(), "sweep reason", { onlyIfUnrecorded: true }));
+
+  const again = filed(await t.ticketLegacy(legacyAlert(), REASON));
+
+  assert.equal(again.alreadyFiled, true);
+  assert.equal(again.issueKey, "SDS-1234");
+  assert.equal(jira.created.length, 1);
+  assert.equal(jira.comments.length, 0, JSON.stringify(jira.comments));
+  assert.deepEqual(jira.calls, ["search", "createIssue"], "and no Jira call at all");
+});
+
+test("the other order holds: escalate filed first, the sweep then finds the record and does nothing", async () => {
+  const jira = fakeJira();
+  const { ticketer: t } = ticketer(jira);
+  filed(await t.ticketLegacy(legacyAlert(), REASON));
+
+  assert.equal(await t.ticketLegacy(legacyAlert(), "sweep reason", { onlyIfUnrecorded: true }), undefined);
+  assert.equal(jira.comments.length, 0);
+});
+
+test("a genuine refire, a different startsAt judged real, comments on the open issue and is then the recorded firing", async () => {
+  const jira = fakeJira();
+  const { ticketer: t, records } = ticketer(jira);
+  filed(await t.ticketLegacy(legacyAlert(), REASON));
+
+  const later = filed(await t.ticketLegacy(legacyAlert({}, { startsAt: "2026-12-16T02:10:00Z" }), "again"));
+  assert.equal(later.alreadyFiled, undefined);
+  assert.equal(later.created, false);
+  assert.equal(jira.comments.length, 1);
+  assert.ok(jira.comments[0].text.includes("2026-12-16T02:10:00Z"));
+  assert.equal([...records.values()][0].startsAt, "2026-12-16T02:10:00Z");
+
+  const same = filed(await t.ticketLegacy(legacyAlert({}, { startsAt: "2026-12-16T02:10:00Z" }), "again"));
+  assert.equal(same.alreadyFiled, true);
+  assert.equal(jira.comments.length, 1);
+});
+
+test("a very long reason is cut under Jira's description limit, with a marker", async () => {
+  const jira = fakeJira();
+  const { ticketer: t } = ticketer(jira);
+
+  filed(await t.ticketLegacy(legacyAlert(), "x".repeat(100_000)));
+
+  const text = JSON.stringify(jira.created[0].description);
+  assert.ok(text.length < 32_000, String(text.length));
+  assert.match(text, /\[truncated\]/);
+});

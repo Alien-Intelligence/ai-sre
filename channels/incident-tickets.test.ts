@@ -221,3 +221,20 @@ test("a database that does not exist yet is not an error and writes no mark", as
   assert.equal(result.examined, 0);
   assert.equal(existsSync(w.markPath), false);
 });
+
+test("the usual order: the sweep files, then escalate posts new for the same firing: one issue, no comment, and the answer says so", async () => {
+  const w = world();
+  await w.sweep.run();
+  w.log("1", FP, "real");
+  await w.sweep.run();
+  const posted: EscalateOutcome = { kind: "posted", channel: "C1", ts: "1.2", superseded: undefined, recovered: false };
+
+  const answer = await runEscalateTool(
+    { alert_fingerprint: FP, alert_name: "x", severity: "critical", environment: "dev", message: "m" },
+    { escalator: { escalate: async () => posted }, tickets: { alertOf: w.alertOf, ticketer: w.ticketer }, log: () => {} }
+  );
+
+  assert.equal(w.created.length, 1);
+  assert.equal(w.comments.length, 0);
+  assert.match(answer.content[0].text, /already filed for this firing/);
+});

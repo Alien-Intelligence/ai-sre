@@ -73,6 +73,8 @@ export type TicketOutcome =
       created: boolean;
       /** The closed issue this one is a regression of; undefined unless it was created for a regression. */
       regressionOf: string | undefined;
+      /** True when no Jira call was made because the issue was already filed for this very firing (a legacy critical's startsAt). */
+      alreadyFiled?: true;
       /** Set when the issue could not be confirmed or recorded, or a comment could not be posted; shown to the session. */
       warning: string | undefined;
     }
@@ -222,6 +224,13 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** Jira refuses a description over 32,767 characters; the reason is the only unbounded part of one. */
+const MAX_REASON_CHARS = 20_000;
+
+function capReason(reason: string): string {
+  return reason.length <= MAX_REASON_CHARS ? reason : `${reason.slice(0, MAX_REASON_CHARS)} ... [truncated]`;
+}
+
 /** The most Jira calls one filing makes. */
 const CALLS_PER_FILING = 3;
 
@@ -351,7 +360,7 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
     }
 
     const warnings: string[] = [];
-    records.set(identity, { identity, label, issueKey: placed.issueKey, recordedAt: now() });
+    records.set(identity, { identity, label, issueKey: placed.issueKey, recordedAt: now(), ...(context === undefined ? {} : { startsAt: alerts[0].startsAt }) });
     try {
       persist();
     } catch (err) {
@@ -423,7 +432,7 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
       return work;
     },
 
-    async ticketLegacy(alert, reason, options = {}) {
+    async ticketLegacy(alert, rawReason, options = {}) {
       if (alert.status !== "firing" || alert.labels.sentinel_class || labelSeverity(alert.labels.severity) !== "critical") return undefined;
       if (typeof alert.fingerprint !== "string" || alert.fingerprint === "") {
         const failure = "the alert has no fingerprint, so its issue cannot be keyed";
@@ -431,7 +440,14 @@ export function createAlertTicketer(deps: AlertTicketerDeps): AlertTicketer {
         return { status: "failed", reason: failure };
       }
       const identity = legacyIdentity(alert.fingerprint);
-      if (options.onlyIfUnrecorded && records.has(identity)) return undefined;
+      const recorded = records.get(identity);
+      if (options.onlyIfUnrecorded && recorded !== undefined) return undefined;
+      // The sweep of incidents.db usually files first, and the escalate that follows is about the same
+      // firing: only a different startsAt is a repeat worth a comment.
+      if (recorded !== undefined && recorded.startsAt === alert.startsAt) {
+        return { status: "filed", issueKey: recorded.issueKey, url: jira.browseUrl(recorded.issueKey), created: false, regressionOf: undefined, warning: undefined, alreadyFiled: true };
+      }
+      const reason = capReason(rawReason);
 
       const running = inflight.get(identity);
       if (running !== undefined) return running;
