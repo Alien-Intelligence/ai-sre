@@ -78,3 +78,9 @@ test("the tracked file keeps what INSTALL.md section 8 once wrote by hand, since
   assert.equal(settings.enableAllProjectMcpServers, true);
   assert.equal(settings.permissions?.defaultMode, "bypassPermissions");
 });
+
+test("INSTALL.md says the deny list is not the boundary and the SigNoz key must be Viewer-role", () => {
+  const install = readFileSync("INSTALL.md", "utf8");
+  assert.match(install, /defence in depth, not the boundary/);
+  assert.match(install, /`SIGNOZ_TOKEN` must be a Viewer-role/);
+});
