@@ -63,18 +63,23 @@ export function isNagged(escalation: Escalation): boolean {
 /**
  * The alert state that ended this escalation's firing, or undefined when it did not end.
  *
- * Resolved means: the alert's latest delivery is a resolve, heard after the escalation was last
- * requested (`lastRequestedAt`). A resolve heard before it belongs to an earlier firing, and the
- * escalate tool was called about a later one. A firing after the resolve starts a new run, the
- * state is then "firing" again and the escalation nags as before; a spurious resolve (bug 193)
- * is undone the same way by the firing's next re-send. Not known (the fingerprint is absent
- * from the state) is never "resolved": the escalation keeps nagging.
+ * Decided on the run, not on times: the alert's latest delivery is a resolve, and the run that
+ * resolve ended began no later than the escalation was last requested (`runBeganAt`, or the run's `startsAt` when the first delivery heard was the resolve), so no newer
+ * run exists that the escalation could be about. That holds when the alert resolved while the
+ * agent was still triaging, before the escalation was requested. A firing after the resolve
+ * starts a new run and the state is "firing" again: the escalation nags as before. So does a
+ * spurious resolve (bug 193) once the firing is re-sent (alert-firing-state.ts). A resolve of an
+ * older run, heard after a newer one began, is ignored by the state itself. Not known (the
+ * fingerprint is absent from the state) is never "resolved": the escalation keeps nagging.
+ *
+ * An entry written before the resolve time was recorded has no `resolvedAt`; it is read as
+ * `lastSeenAt`, as the digest does.
  */
 export function resolvedAlertState(escalation: Escalation, firing: FiringLookup): (AlertState & { resolvedAt: number }) | undefined {
   const state = firing(escalation.alertFingerprint);
-  if (state === undefined || state.status !== "resolved" || state.resolvedAt === undefined) return undefined;
-  if (state.resolvedAt <= escalation.lastRequestedAt) return undefined;
-  return { ...state, resolvedAt: state.resolvedAt };
+  if (state === undefined || state.status !== "resolved") return undefined;
+  if (Math.min(state.runBeganAt, state.runStartsAtMs) > escalation.lastRequestedAt) return undefined;
+  return { ...state, resolvedAt: state.resolvedAt ?? state.lastSeenAt };
 }
 
 /** The nag due for `escalation` at `now`, or undefined when none is. Changes nothing. */

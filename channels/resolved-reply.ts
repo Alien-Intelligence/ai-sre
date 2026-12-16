@@ -17,7 +17,7 @@
 // (slack-poster.ts).
 
 import type { AlertmanagerAlert } from "./alert-delivery.js";
-import type { Escalation } from "./escalation-store.js";
+import type { Escalation, Severity } from "./escalation-store.js";
 import type { SlackPoster } from "./slack-poster.js";
 import { escapeSlackText } from "./slack-text.js";
 
@@ -27,6 +27,7 @@ export interface LiveThread {
   threadTs: string;
   alertName: string;
   environment: string;
+  severity: Severity;
 }
 
 export interface ResolvedReplier {
@@ -50,6 +51,7 @@ export function findLiveThread(escalations: Map<string, Escalation>, fingerprint
     threadTs: escalation.slackThreadTs,
     alertName: escalation.alertName,
     environment: escalation.environment,
+    severity: escalation.severity,
   };
 }
 
@@ -65,7 +67,7 @@ function resolvedAtIso(alert: AlertmanagerAlert, receivedAt: number): string {
 
 /** The in-thread message: the last post of a resolved escalation's thread, with the time it resolved. */
 export function resolvedText(thread: LiveThread, alert: AlertmanagerAlert, receivedAt: number): string {
-  return `:white_check_mark: *Resolved*: alert *${escapeSlackText(thread.alertName)}* [${escapeSlackText(thread.environment.toUpperCase())}] resolved at ${resolvedAtIso(alert, receivedAt)} (UTC). No more reminders will be sent for this escalation. Posted by the alert channel, no investigation was run.`;
+  return `:white_check_mark: *Resolved*: alert *${escapeSlackText(thread.alertName)}* [${escapeSlackText(thread.environment.toUpperCase())}] resolved at ${resolvedAtIso(alert, receivedAt)} (UTC). ${thread.severity === "critical" ? "Reminders stop while it stays resolved. " : ""}Posted by the alert channel, no investigation was run.`;
 }
 
 export interface ResolvedReplierOptions {

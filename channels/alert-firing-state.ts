@@ -58,6 +58,12 @@ export const CONTINUITY_MS = 26 * 60 * 60 * 1000;
  */
 export const RESOLVED_QUIET_MS = CONTINUITY_MS;
 
+/**
+ * A firing of the episode a resolve just ended, heard within this long after the resolve, is a delayed copy that
+ * overtook it, not a sign the resolve was wrong (a Slack-side re-send comes after repeat_interval, an hour or more).
+ */
+export const LATE_COPY_GRACE_MS = 5 * 60 * 1000;
+
 export interface AlertState {
   fingerprint: string;
   status: "firing" | "resolved";
@@ -174,6 +180,28 @@ export function loadFiringSnapshot(options: FiringStateOptions): FiringLookup {
   return (fingerprint) => states.get(fingerprint);
 }
 
+/**
+ * The reader slack-sre.ts's nag sweep uses, once a minute: a snapshot per call, like loadFiringSnapshot, but a
+ * failure to read the file is logged when it first happens and again only when it changes or comes back, not
+ * every minute. A file that cannot be read knows no alert as resolved, so the escalations keep nagging.
+ */
+export function createFiringReader(options: FiringStateOptions): () => FiringLookup {
+  const { log = (line: string) => console.error(line), ...rest } = options;
+  let reported = new Set<string>();
+  return () => {
+    const lines = new Set<string>();
+    const lookup = loadFiringSnapshot({
+      ...rest,
+      log: (line) => {
+        lines.add(line);
+        if (!reported.has(line)) log(line);
+      },
+    });
+    reported = lines;
+    return lookup;
+  };
+}
+
 /** The alert's key and episode start, or undefined when it cannot be tracked. */
 function keyOf(alert: ObservedAlert): { fingerprint: string; status: "firing" | "resolved"; startsAtMs: number } | undefined {
   const { fingerprint, status, startsAt } = alert;
@@ -226,7 +254,17 @@ export function createFiringState(options: FiringStateOptions): FiringState {
       const at = now();
       const known = states.get(fingerprint);
       if (known === undefined) {
-        states.set(fingerprint, { fingerprint, status, startsAtMs, runStartsAtMs: startsAtMs, runBeganAt: at, accepted: false, lastSeenAt: at });
+        // A resolve heard first (the agent was deployed while it fired) still ends the run: it carries its time
+        states.set(fingerprint, {
+          fingerprint,
+          status,
+          startsAtMs,
+          runStartsAtMs: startsAtMs,
+          runBeganAt: at,
+          accepted: false,
+          lastSeenAt: at,
+          ...(status === "resolved" ? { resolvedAt: at } : {}),
+        });
       } else if (status === "resolved") {
         // Only a resolve of this run (or a later one) ends it: a late copy of an earlier episode's resolve does not
         if (startsAtMs < known.runStartsAtMs) return;
@@ -240,8 +278,17 @@ export function createFiringState(options: FiringStateOptions): FiringState {
         // The same run: a re-send, or SigNoz moved startsAt forward without a resolve
         states.set(fingerprint, { ...known, startsAtMs, lastSeenAt: at });
       } else {
-        // Held as resolved: a firing after the resolve starts a new run; a copy of the one it ended does not
-        if (startsAtMs <= known.startsAtMs) return;
+        // Held as resolved: a firing after the resolve starts a new run
+        if (startsAtMs < known.startsAtMs) return; // a late copy of an earlier episode
+        if (startsAtMs === known.startsAtMs) {
+          // The firing the resolve ended, heard again after the grace for delayed copies: the resolve was spurious
+          // (bug 193) and the alert never stopped firing, so the run goes on and is no longer resolved
+          if (at - (known.resolvedAt ?? known.lastSeenAt) < LATE_COPY_GRACE_MS) return;
+          const { resolvedAt: _spurious, ...firing } = known;
+          states.set(fingerprint, { ...firing, status, lastSeenAt: at });
+          dirty = true;
+          return;
+        }
         states.set(fingerprint, { fingerprint, status, startsAtMs, runStartsAtMs: startsAtMs, runBeganAt: at, accepted: false, lastSeenAt: at });
       }
       dirty = true;

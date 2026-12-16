@@ -10,6 +10,9 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFiringState, loadFiringSnapshot, FIRING_STATE_TTL_MS } from "./alert-firing-state.js";
+import * as firing from "./alert-firing-state.js";
+
+const { LATE_COPY_GRACE_MS } = firing;
 
 const HOUR = 60 * 60 * 1000;
 const T0 = Date.parse("2026-12-07T17:58:00Z");
@@ -129,4 +132,33 @@ test("the state file is written with an fsync before its rename, and survives a 
   h.state.accept({ fingerprint: FP, status: "firing", startsAt: EPISODE_1 });
   h.state.flush();
   assert.ok(h.reopen().continues({ fingerprint: FP, status: "firing", startsAt: EPISODE_1 }));
+});
+
+test("a firing of the episode a resolve ended, re-sent after the grace for late copies, shows the resolve was spurious", () => {
+  const h = setup();
+  h.state.observe({ fingerprint: FP, status: "firing", startsAt: EPISODE_1 });
+  h.advance(HOUR);
+  h.state.observe({ fingerprint: FP, status: "resolved", startsAt: EPISODE_1 });
+  h.advance(LATE_COPY_GRACE_MS - 1);
+  h.state.observe({ fingerprint: FP, status: "firing", startsAt: EPISODE_1 });
+  h.state.flush();
+  assert.equal(h.lookup(FP)?.status, "resolved", "inside the grace it is a late copy");
+
+  h.advance(HOUR);
+  h.state.observe({ fingerprint: FP, status: "firing", startsAt: EPISODE_1 });
+  h.state.flush();
+
+  const state = h.lookup(FP);
+  assert.equal(state?.status, "firing");
+  assert.equal(state?.resolvedAt, undefined);
+  assert.equal(state?.runStartsAtMs, Date.parse(EPISODE_1));
+});
+
+test("a resolve heard with no firing before it records when it was heard", () => {
+  const h = setup();
+  h.state.observe({ fingerprint: FP, status: "resolved", startsAt: EPISODE_1 });
+  h.state.flush();
+
+  assert.equal(h.lookup(FP)?.status, "resolved");
+  assert.equal(h.lookup(FP)?.resolvedAt, T0);
 });

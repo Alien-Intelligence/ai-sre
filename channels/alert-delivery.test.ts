@@ -12,7 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAlertDedupe, DEDUPE_TTL_MS } from "./alert-dedupe.js";
 import { createFiringState, loadFiringSnapshot } from "./alert-firing-state.js";
-import type { LiveThread, ResolvedReplier } from "./resolved-reply.js";
+import { createResolvedReplier, type LiveThread, type ResolvedReplier } from "./resolved-reply.js";
+import type { SlackMessage, SlackPoster } from "./slack-poster.js";
 import { createFlapHold, FLAP_HOLD_MS } from "./alert-hold.js";
 import { deliverAlerts, releaseHeldAlerts, type AlertmanagerAlert, type AlertmanagerPayload } from "./alert-delivery.js";
 import { createAlertTicketer, type AlertTicketer, type TicketKinds, type TicketOutcome } from "./alert-ticket.js";
@@ -54,13 +55,15 @@ function payload(alerts: AlertmanagerAlert[], from: "am-s" | "am-r"): Alertmanag
 }
 
 /** The live escalation threads the harness knows, by fingerprint. */
-const THREAD: LiveThread = { channel: "C0SRE", threadTs: "1700000000.000100", alertName: "High Error Rate", environment: "prod" };
+const THREAD: LiveThread = { channel: "C0SRE", threadTs: "1700000000.000100", alertName: "High Error Rate", environment: "prod", severity: "critical" };
 
 function harness(
   options: {
     failPushes?: number;
     threads?: Record<string, LiveThread>;
     failReplies?: number;
+    /** The real replier, instead of the recording stand-in. */
+    replier?: ResolvedReplier;
     holdPath?: string;
     firingPath?: string;
     deferStart?: boolean;
@@ -111,7 +114,7 @@ function harness(
     dedupe,
     firingState,
     flapHold,
-    resolvedReplier,
+    resolvedReplier: options.replier ?? resolvedReplier,
     push: async (sent: AlertmanagerAlert[] | AlertmanagerAlert, _status?: unknown, ticket?: TicketOutcome) => {
       pushedTickets.push(ticket);
       if (failuresLeft > 0) {
@@ -427,6 +430,22 @@ test("the second Alertmanager's copy of a resolve is not answered in the thread 
 
   assert.equal(h.replies.length, 1);
   assert.equal(second.counts.duplicates, 1);
+});
+
+test("the real replier posts a resolve's thread message once even when both Alertmanagers deliver it", async () => {
+  const posted: SlackMessage[] = [];
+  const poster: SlackPoster = { post: async (m) => (posted.push(m), "1"), findRecent: async () => undefined };
+  const escalations = new Map([
+    ["a1b2c3d4e5f60718", { alertFingerprint: "a1b2c3d4e5f60718", alertName: "High Error Rate", severity: "critical" as const, environment: "prod", slackThreadTs: THREAD.threadTs, slackChannel: THREAD.channel, escalatedAt: 0, lastNagAt: 0, acknowledged: false, acknowledgedBy: undefined, nagCount: 0, superseded: false, earlierThreadTs: [], lastRequestedAt: 0 }],
+  ]);
+  const h = harness({ replier: createResolvedReplier({ loadEscalations: () => escalations, poster }) });
+
+  await h.deliver(payload([alert(RESOLVED)], "am-s"));
+  h.advance(30_000);
+  await h.deliver(payload([alert(RESOLVED)], "am-r"));
+
+  assert.equal(posted.length, 1);
+  assert.match(posted[0].text, /resolved at 2026-10-28T09:05:00Z/);
 });
 
 test("a resolved alert whose thread reply fails goes to the session, so the resolution is never lost", async () => {

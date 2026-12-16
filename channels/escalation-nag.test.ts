@@ -6,10 +6,11 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFiringState, loadFiringSnapshot, type FiringLookup } from "./alert-firing-state.js";
+import * as firingState from "./alert-firing-state.js";
 import { dueNag, isNagged, type NagSettings } from "./escalation-nag.js";
 import * as nag from "./escalation-nag.js";
 import { createEscalationStore, type Escalation } from "./escalation-store.js";
@@ -196,15 +197,68 @@ test("a re-fire after the resolve is a new firing: the escalation nags again", (
   assert.ok(nagDueAt(firingPath, esc, refiredAt + SLACK_ONLY_DUE));
 });
 
-test("an escalation requested after the resolve is not stopped by it", () => {
+test("an alert that resolved while the agent was still triaging does not nag once escalated", () => {
   const { firingPath } = sandbox();
   webhookHears(firingPath, "firing", "2026-12-15T20:48:00Z", FIRED_AT);
-  webhookHears(firingPath, "resolved", "2026-12-15T20:48:00Z", RESOLVED_AT);
-  const requestedLater = critical();
-  requestedLater.lastRequestedAt = RESOLVED_AT + MINUTE;
-  requestedLater.lastNagAt = RESOLVED_AT + MINUTE;
+  webhookHears(firingPath, "resolved", "2026-12-15T20:48:00Z", FIRED_AT + 5 * MINUTE);
+  const escalatedAfter = { ...critical(), escalatedAt: FIRED_AT + 12 * MINUTE, lastRequestedAt: FIRED_AT + 12 * MINUTE, lastNagAt: FIRED_AT + 12 * MINUTE };
 
-  assert.ok(nagDueAt(firingPath, requestedLater, RESOLVED_AT + MINUTE + SLACK_ONLY_DUE));
+  assert.equal(nagDueAt(firingPath, escalatedAfter, FIRED_AT + 12 * MINUTE + SLACK_ONLY_DUE), undefined);
+});
+
+test("the live case: 6ad6e530 (requested 20:49:21Z, run began 20:43Z, resolved 21:13:15Z) stops", () => {
+  const live: FiringLookup = () => ({
+    fingerprint: FINGERPRINT,
+    status: "resolved",
+    startsAtMs: 1797367380000,
+    runStartsAtMs: 1797367380000,
+    runBeganAt: 1797367395359,
+    accepted: true,
+    lastSeenAt: 1797369195134,
+    resolvedAt: 1797369195134,
+  });
+  const esc = { ...critical(), lastRequestedAt: 1797367761694, lastNagAt: Date.parse("2026-12-16T13:50:00Z"), nagCount: 14 };
+
+  assert.equal(dueNag(esc, Date.parse("2026-12-16T15:50:00Z"), SETTINGS, live), undefined);
+});
+
+test("a resolve re-sent after a spurious resolve keeps the escalation nagging", () => {
+  const { firingPath } = sandbox();
+  const esc = critical();
+  webhookHears(firingPath, "firing", "2026-12-15T20:48:00Z", FIRED_AT);
+  webhookHears(firingPath, "resolved", "2026-12-15T20:48:00Z", RESOLVED_AT);
+  assert.equal(nagDueAt(firingPath, esc, RESOLVED_AT + SLACK_ONLY_DUE), undefined);
+
+  webhookHears(firingPath, "firing", "2026-12-15T20:48:00Z", RESOLVED_AT + 60 * MINUTE);
+
+  assert.ok(nagDueAt(firingPath, esc, RESOLVED_AT + 60 * MINUTE + SLACK_ONLY_DUE));
+});
+
+test("a resolve heard with no firing before it stops the nags, and an entry without resolvedAt reads as lastSeenAt", () => {
+  const { firingPath } = sandbox();
+  webhookHears(firingPath, "resolved", "2026-12-15T20:48:00Z", RESOLVED_AT);
+  assert.equal(nagDueAt(firingPath, critical(), RESOLVED_AT + SLACK_ONLY_DUE), undefined);
+
+  const legacy: FiringLookup = () => ({ fingerprint: FINGERPRINT, status: "resolved", startsAtMs: FIRED_AT, runStartsAtMs: FIRED_AT, runBeganAt: FIRED_AT, accepted: true, lastSeenAt: RESOLVED_AT });
+  assert.equal(dueNag(critical(), RESOLVED_AT + SLACK_ONLY_DUE, SETTINGS, legacy), undefined);
+  assert.equal(nag.resolvedAlertState(critical(), legacy)?.resolvedAt, RESOLVED_AT);
+});
+
+test("a corrupt alert-firing.json is logged once, not every sweep, and the nags go on", () => {
+  const { firingPath } = sandbox();
+  writeFileSync(firingPath, "{not json");
+  const logs: string[] = [];
+  const read = firingState.createFiringReader({ path: firingPath, now: () => FIRED_AT, log: (line) => logs.push(line) });
+
+  for (let sweep = 0; sweep < 5; sweep++) {
+    assert.ok(dueNag(critical(), FIRED_AT + SLACK_ONLY_DUE, SETTINGS, read()), "still nagged");
+  }
+  assert.equal(logs.length, 1);
+
+  writeFileSync(firingPath, '{"other": 1}');
+  read();
+  read();
+  assert.equal(logs.length, 2, "a different failure is logged once more");
 });
 
 test("a fingerprint the firing state does not know keeps nagging, and a missing file is not a resolve", () => {
@@ -222,11 +276,47 @@ test("acknowledged and superseded escalations stay un-nagged whatever the firing
   }
 });
 
-test("a record persisted by 0.18.0 (no new field) loads unchanged", () => {
+test("a record persisted by 0.18.0 (hand-written, no new field) loads unchanged", () => {
   const { escalationsPath } = sandbox();
-  const store = createEscalationStore({ path: escalationsPath, now: () => RESOLVED_AT });
-  store.save(new Map([[FINGERPRINT, critical()]]));
-  assert.deepEqual(store.load().get(FINGERPRINT), critical());
+  writeFileSync(
+    escalationsPath,
+    JSON.stringify([
+      {
+        alertFingerprint: "6ad6e5306db39760",
+        alertName: "SLI burning: worker_job",
+        severity: "critical",
+        environment: "prod",
+        slackThreadTs: "1797367761.000100",
+        slackChannel: "C0SRE",
+        escalatedAt: 1797367761694,
+        lastNagAt: 1797429000000,
+        acknowledged: false,
+        nagCount: 14,
+        superseded: false,
+        earlierThreadTs: [],
+        lastRequestedAt: 1797367761694,
+      },
+    ])
+  );
+
+  const loaded = createEscalationStore({ path: escalationsPath, now: () => 1797429000000 }).load().get("6ad6e5306db39760");
+
+  assert.deepEqual(loaded, {
+    alertFingerprint: "6ad6e5306db39760",
+    alertName: "SLI burning: worker_job",
+    severity: "critical",
+    environment: "prod",
+    slackThreadTs: "1797367761.000100",
+    slackChannel: "C0SRE",
+    escalatedAt: 1797367761694,
+    lastNagAt: 1797429000000,
+    acknowledged: false,
+    acknowledgedBy: undefined,
+    nagCount: 14,
+    superseded: false,
+    earlierThreadTs: [],
+    lastRequestedAt: 1797367761694,
+  });
 });
 
 test("an escalation resolved before the deploy stops nagging from the firing state already on disk", () => {
@@ -239,7 +329,7 @@ test("an escalation resolved before the deploy stops nagging from the firing sta
   assert.equal(nagDueAt(firingPath, esc, lastNag + SLACK_ONLY_DUE), undefined);
 });
 
-test("the resolved reply says when the alert resolved, and is posted once", async () => {
+test("the resolved reply says when the alert resolved", async () => {
   const posted: SlackMessage[] = [];
   const poster: SlackPoster = { post: async (m) => (posted.push(m), "1"), findRecent: async () => undefined };
   const replier = createResolvedReplier({ loadEscalations: () => new Map([[FINGERPRINT, critical()]]), poster, now: () => RESOLVED_AT });

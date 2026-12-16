@@ -40,7 +40,7 @@ function alert(overrides: Partial<AlertmanagerAlert> = {}): AlertmanagerAlert {
 }
 
 test("a posted, unsuperseded escalation is a live thread, acknowledged or not", () => {
-  const expected = { channel: "C0SRE", threadTs: "1700000000.000100", alertName: "High Error Rate", environment: "prod" };
+  const expected = { channel: "C0SRE", threadTs: "1700000000.000100", alertName: "High Error Rate", environment: "prod", severity: "critical" };
   assert.deepEqual(findLiveThread(new Map([["fp1", escalation()]]), "fp1"), expected);
   assert.deepEqual(findLiveThread(new Map([["fp1", escalation({ acknowledged: true, acknowledgedBy: "Leo" })]]), "fp1"), expected);
 });
@@ -79,7 +79,7 @@ test("a failed post rejects, so the caller can fall back", async () => {
 });
 
 test("the text escapes what the sender wrote, so a payload cannot mention anyone", () => {
-  const thread = { channel: "C", threadTs: "1", alertName: "<!channel> down", environment: "prod" };
+  const thread = { channel: "C", threadTs: "1", alertName: "<!channel> down", environment: "prod", severity: "critical" as const };
   const text = resolvedText(thread, alert({ endsAt: "<@U1>" }), Date.parse("2026-10-28T09:10:00Z"));
 
   assert.doesNotMatch(text, /<!channel>|<@U1>/);
@@ -88,6 +88,16 @@ test("the text escapes what the sender wrote, so a payload cannot mention anyone
 });
 
 test("a zero endsAt (still-open alert) takes the time the resolve was received", () => {
-  const thread = { channel: "C", threadTs: "1", alertName: "x", environment: "dev" };
+  const thread = { channel: "C", threadTs: "1", alertName: "x", environment: "dev", severity: "critical" as const };
   assert.match(resolvedText(thread, alert({ endsAt: "0001-01-01T00:00:00Z" }), Date.parse("2026-10-28T09:10:00Z")), /resolved at 2026-10-28T09:10:00Z \(UTC\)/);
+});
+
+test("only a critical thread says reminders stop, and not that none will ever be sent", () => {
+  const critical = { channel: "C", threadTs: "1", alertName: "x", environment: "prod", severity: "critical" as const };
+  const warning = { ...critical, severity: "warning" as const };
+  const at = Date.parse("2026-10-28T09:10:00Z");
+
+  assert.match(resolvedText(critical, alert(), at), /Reminders stop while it stays resolved\./);
+  assert.doesNotMatch(resolvedText(warning, alert(), at), /Reminders/);
+  assert.doesNotMatch(resolvedText(critical, alert(), at), /No more reminders/);
 });
