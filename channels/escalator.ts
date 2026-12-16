@@ -428,7 +428,8 @@ export function createEscalator(deps: EscalatorDeps): Escalator {
   /** The request as it stands, noted as unchecked in the post, and logged: the session's severity is then unchecked. */
   function unverified(request: EscalateRequest, note: string): { request: EscalateRequest } {
     log(`[escalator] label severity not verified for ${request.alertFingerprint}: session severity ${request.severity}; ${note}`);
-    return { request: { ...request, labelNote: note } };
+    // The note is also posted to Slack, where the sender's text must be escaped; the log takes it as written
+    return { request: { ...request, labelNote: escapeSlackText(note) } };
   }
 
   /** Holds an escalation below critical to its alert's label; the request to post, or why it is refused. */
@@ -449,8 +450,7 @@ export function createEscalator(deps: EscalatorDeps): Escalator {
     if (labels === undefined) return unverified(request, "no firing alert is recorded for this fingerprint");
     const label = labelSeverity(labels.severity);
     if (label === undefined) {
-      const raw = escapeSlackText((labels.severity ?? "").slice(0, 40));
-      return unverified(request, labels.severity === undefined ? "the alert has no severity label" : `the alert's severity label "${raw}" is not one this tool compares`);
+      return unverified(request, labels.severity === undefined ? "the alert has no severity label" : `the alert's severity label ${JSON.stringify(labels.severity.slice(0, 40))} is not one this tool compares`);
     }
 
     if (request.loweredFrom && request.loweredFrom.severity !== label) {

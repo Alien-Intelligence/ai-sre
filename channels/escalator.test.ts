@@ -757,3 +757,14 @@ test("an unverified label is logged with the fingerprint, the session severity a
   // The log line never carries the message, which can quote secrets
   assert.doesNotMatch(none.logs[0], /5xx above 5%/);
 });
+
+test("the log line carries the severity label as written, without Slack escaping", async () => {
+  const h = harness({ labels: { severity: "a&b<c>" } });
+
+  await h.escalator.escalate(request({ severity: "info", environment: "dev" }));
+
+  assert.match(h.logs[0], /"a&b<c>"/);
+  assert.doesNotMatch(h.logs[0], /&amp;|&lt;|&gt;/);
+  // The Slack post is still escaped
+  assert.match(h.posts[0].text, /a&amp;b&lt;c&gt;/);
+});
