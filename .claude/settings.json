@@ -1,0 +1,11 @@
+{
+  "skipDangerousModePermissionPrompt": true,
+  "enableAllProjectMcpServers": true,
+  "permissions": {
+    "defaultMode": "bypassPermissions",
+    "deny": [
+      "mcp__signoz__create_alert_rule",
+      "mcp__signoz__start_live_tail"
+    ]
+  }
+}

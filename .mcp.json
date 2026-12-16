@@ -14,7 +14,7 @@
     },
     "signoz": {
       "command": "npx",
-      "args": ["signoz-mcp-server"],
+      "args": ["-y", "signoz-mcp-server@1.2.2"],
       "env": {
         "SIGNOZ_URL": "${SIGNOZ_URL}",
         "SIGNOZ_TOKEN": "${SIGNOZ_TOKEN}"
