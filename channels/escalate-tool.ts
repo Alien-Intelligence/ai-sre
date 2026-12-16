@@ -77,7 +77,9 @@ function errorMessage(err: unknown): string {
  * escalate again to retry (a joined thread files only when no issue is recorded yet).
  */
 async function ticketNote(request: EscalateRequest, outcome: EscalateOutcome, deps: EscalateToolDeps): Promise<string> {
-  const retry = outcome.kind === "deduplicated";
+  // Only a new top-level post can be a new firing. Joining a thread, re-paging a stale one (superseded)
+  // and adopting a post that timed out (recovered) say nothing new about the alert.
+  const retry = outcome.kind === "deduplicated" || outcome.superseded !== undefined || outcome.recovered;
   let ticket: TicketOutcome | undefined;
   try {
     const alert = await deps.tickets.alertOf(request.alertFingerprint);

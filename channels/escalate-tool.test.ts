@@ -170,3 +170,39 @@ test("a retained alert that cannot be read does not drop the escalation either",
   assert.match(answer.content[0].text, /SDS ticket was NOT filed/);
   assert.match(answer.content[0].text, /EACCES/);
 });
+
+// -- Review fixes ------------------------------------------------------------------------------
+
+test("a re-page that supersedes a stale thread, or adopts a post that timed out, is not a new firing: onlyIfUnrecorded", async () => {
+  const superseded: EscalateOutcome = { kind: "posted", channel: "C1", ts: "1.2", superseded: { ts: "0.9", reason: "the earlier thread has waited 3 h unacknowledged" }, recovered: false };
+  const recovered: EscalateOutcome = { kind: "posted", channel: "C1", ts: "1.2", superseded: undefined, recovered: true };
+  for (const outcome of [superseded, recovered]) {
+    const { result, filings } = runWithTickets(outcome, { ticket: undefined });
+    await result;
+    assert.deepEqual(filings.map((f) => f.onlyIfUnrecorded), [true]);
+  }
+});
+
+test("a critical escalated below its label (lowered_from critical) still gets its ticket: lowering never cancels it", async () => {
+  const filings: string[] = [];
+  const answer = await runEscalateTool(
+    { ...ARGS, severity: "warning", environment: "dev", lowered_from: "critical", lower_reason: "dev canary" },
+    {
+      escalator: { escalate: async () => POSTED },
+      tickets: {
+        alertOf: async () => LEGACY,
+        ticketer: {
+          ticketLegacy: async (alert) => {
+            filings.push(alert.labels.severity);
+            return FILED;
+          },
+        },
+      },
+      log: () => {},
+    }
+  );
+
+  assert.equal(answer.isError, false);
+  assert.deepEqual(filings, ["critical"]);
+  assert.match(answer.content[0].text, /SDS-9/);
+});
